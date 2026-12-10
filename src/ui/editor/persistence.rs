@@ -121,6 +121,8 @@ mod tests {
             cwd: None,
             env: Default::default(),
             wait_after_ms: None,
+            group: Vec::new(),
+            match_class: None,
         })
     }
 
@@ -130,10 +132,14 @@ mod tests {
             name: format!("Workset {id}"),
             desc: "".into(),
             workspace: None,
+            monitor: None,
             commands: vec![],
             cwd: None,
             env: Default::default(),
             layout: None,
+            workspaces: Vec::new(),
+            reuse: false,
+            silent: false,
         }
     }
 
@@ -184,10 +190,14 @@ mod tests {
             name: "Old".into(),
             desc: "".into(),
             workspace: None,
+            monitor: None,
             commands: vec!["oldcmd".into()],
             cwd: None,
             env: Default::default(),
             layout: Some(sample_leaf(1, "oldcmd")),
+            workspaces: Vec::new(),
+            reuse: false,
+            silent: false,
         };
         let cfg = AppConfig {
             version: 1,
@@ -217,6 +227,7 @@ mod tests {
             name: "New".into(),
             desc: "d".into(),
             workspace: Some("ws".into()),
+            monitor: None,
             commands: vec!["newcmd".into()],
             cwd: None,
             env: Default::default(),
@@ -226,6 +237,9 @@ mod tests {
                 left: Box::new(sample_leaf(1, "a")),
                 right: Box::new(sample_leaf(2, "b")),
             })),
+            workspaces: Vec::new(),
+            reuse: false,
+            silent: false,
         };
         persist_workset(&new_ws, "old", &Some("tabB".into()), &path).unwrap();
 
@@ -255,10 +269,14 @@ mod tests {
                 name: "Other".into(),
                 desc: "".into(),
                 workspace: None,
+                monitor: None,
                 commands: vec![],
                 cwd: None,
                 env: Default::default(),
                 layout: Some(sample_leaf(1, "x")),
+                workspaces: Vec::new(),
+                reuse: false,
+                silent: false,
             }],
         };
         cfg.save(&path).unwrap();
@@ -268,10 +286,14 @@ mod tests {
             name: "New".into(),
             desc: "".into(),
             workspace: None,
+            monitor: None,
             commands: vec![],
             cwd: None,
             env: Default::default(),
             layout: Some(sample_leaf(2, "y")),
+            workspaces: Vec::new(),
+            reuse: false,
+            silent: false,
         };
         let err = persist_workset(&ws, "different", &None, &path).unwrap_err();
         assert!(format!("{err}").contains("ID already exists"));

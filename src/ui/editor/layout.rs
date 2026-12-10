@@ -15,6 +15,8 @@ pub(super) fn ensure_layout(ws: Workset) -> LayoutNode {
             cwd: None,
             env: Default::default(),
             wait_after_ms: None,
+            group: Vec::new(),
+            match_class: None,
         })
     }
 }
@@ -99,6 +101,8 @@ pub(super) fn replace_leaf_with_split(
                 cwd: None,
                 env: Default::default(),
                 wait_after_ms: None,
+                group: Vec::new(),
+                match_class: None,
             });
             let old_leaf = LayoutNode::Leaf(existing.clone());
             let split = SplitNode {
@@ -325,6 +329,8 @@ mod tests {
             cwd: None,
             env: Default::default(),
             wait_after_ms: None,
+            group: Vec::new(),
+            match_class: None,
         })
     }
 
@@ -415,6 +421,8 @@ mod tests {
             cwd: None,
             env: Default::default(),
             wait_after_ms: None,
+            group: Vec::new(),
+            match_class: None,
         };
         assert!(set_leaf_at_path(
             &mut node,

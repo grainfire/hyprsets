@@ -413,10 +413,14 @@ mod tests {
             name: format!("Workset {id}"),
             desc: String::new(),
             workspace: None,
+            monitor: None,
             commands: vec![],
             cwd: None,
             env: Default::default(),
             layout: None,
+            workspaces: Vec::new(),
+            reuse: false,
+            silent: false,
         }
     }
 

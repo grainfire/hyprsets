@@ -1,7 +1,8 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, IsTerminal, Write},
+    path::PathBuf,
     thread,
     time::Instant,
 };
@@ -9,20 +10,47 @@ use std::{
 use anyhow::{Context, Result, bail};
 
 use crate::{
-    config::Workset,
-    hyprctl::{self, Client, WorkspaceBasic},
+    config::{LayoutNode, Workset},
+    hyprctl::{self, Client, Monitor, WorkspaceBasic},
 };
 
 use super::{
     WINDOW_APPEAR_TIMEOUT, WINDOW_POLL_INTERVAL, WORKSPACE_SWITCH_TIMEOUT, acquire_launch_lock,
-    actions_layout::{run_commands, run_layout},
+    actions_layout::{collect_reusable_addresses, run_commands, run_layout},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CleanPolicy {
+    #[default]
     Prompt,
     Clean,
     Keep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct RunOptions {
+    pub verbose: bool,
+    pub clean_policy: CleanPolicy,
+    pub reuse: bool,
+    pub silent: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct EffectiveWorkspace {
+    pub id: String,
+    pub name: String,
+    pub workspace: Option<String>,
+    pub monitor: Option<String>,
+    pub commands: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub env: HashMap<String, String>,
+    pub layout: Option<LayoutNode>,
+}
+
+#[derive(Clone, Debug)]
+struct OriginalFocus {
+    monitor_name: Option<String>,
+    workspace: WorkspaceTarget,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,7 +202,20 @@ impl WorkspaceTarget {
         &self.kind
     }
 
-    fn context(&self) -> WorkspaceContext {
+    pub(crate) fn is_special(&self) -> bool {
+        matches!(self.kind, WorkspaceTargetKind::Special(_))
+    }
+
+    pub(crate) fn hypr_rule_spec(&self) -> String {
+        match &self.kind {
+            WorkspaceTargetKind::Id(id) => id.to_string(),
+            WorkspaceTargetKind::Name(name) => format!("name:{name}"),
+            WorkspaceTargetKind::Special(None) => "special".to_string(),
+            WorkspaceTargetKind::Special(Some(name)) => format!("special:{name}"),
+        }
+    }
+
+    pub(crate) fn context(&self) -> WorkspaceContext {
         let basic = match &self.kind {
             WorkspaceTargetKind::Id(id) => WorkspaceBasic {
                 id: *id,
@@ -202,12 +243,125 @@ impl WorkspaceTarget {
     }
 }
 
-fn workspace_override(ws: &Workset) -> Option<WorkspaceTarget> {
-    ws.workspace
-        .as_deref()
-        .map(str::trim)
+pub(crate) fn resolve_monitor_name(spec: &str, monitors: &[Monitor]) -> Option<String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(m) = monitors
+        .iter()
+        .find(|m| m.name.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(m.name.clone());
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    monitors
+        .iter()
+        .find(|m| m.description.to_ascii_lowercase().contains(&needle))
+        .map(|m| m.name.clone())
+}
+
+pub(crate) fn effective_workspaces(ws: &Workset) -> Vec<EffectiveWorkspace> {
+    if ws.workspaces.is_empty() {
+        return vec![EffectiveWorkspace {
+            id: ws.id.clone(),
+            name: ws.name.clone(),
+            workspace: ws.workspace.clone(),
+            monitor: ws.monitor.clone(),
+            commands: ws.commands.clone(),
+            cwd: ws.cwd.clone(),
+            env: ws.env.clone(),
+            layout: ws.layout.clone(),
+        }];
+    }
+
+    ws.workspaces
+        .iter()
+        .map(|entry| {
+            let mut merged_env = ws.env.clone();
+            merged_env.extend(entry.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+            EffectiveWorkspace {
+                id: ws.id.clone(),
+                name: ws.name.clone(),
+                workspace: entry.workspace.clone(),
+                monitor: entry.monitor.clone().or_else(|| ws.monitor.clone()),
+                commands: entry.commands.clone(),
+                cwd: entry.cwd.clone().or_else(|| ws.cwd.clone()),
+                env: merged_env,
+                layout: entry.layout.clone(),
+            }
+        })
+        .collect()
+}
+
+fn workspace_override_from_option(raw: Option<&str>) -> Option<WorkspaceTarget> {
+    raw.map(str::trim)
         .filter(|v| !v.is_empty())
         .map(WorkspaceTarget::from_raw)
+}
+
+fn workspace_override(ws: &Workset) -> Option<WorkspaceTarget> {
+    workspace_override_from_option(ws.workspace.as_deref())
+}
+
+fn capture_original_focus() -> Option<OriginalFocus> {
+    let monitor_name = hyprctl::active_monitor().ok().map(|m| m.name);
+    let (ctx, _) = resolve_active_workspace(false).ok()?;
+    Some(OriginalFocus {
+        monitor_name,
+        workspace: WorkspaceTarget::from_context(&ctx),
+    })
+}
+
+fn restore_original_focus(orig: &OriginalFocus, verbose: bool) {
+    if let Some(mon) = &orig.monitor_name {
+        if verbose {
+            println!(" restoring original monitor: {mon}");
+        }
+        if let Err(err) = hyprctl::focus_monitor(mon) {
+            eprintln!("warning: failed to restore original monitor '{mon}': {err}");
+        }
+    }
+    if verbose {
+        println!(" restoring original workspace: {}", orig.workspace.label());
+    }
+    if let Err(err) = hyprctl::focus_workspace(&orig.workspace) {
+        eprintln!(
+            "warning: failed to restore original {}: {err}",
+            orig.workspace.label()
+        );
+    }
+}
+
+fn apply_monitor_target(spec: &str, target: &WorkspaceTarget, verbose: bool) {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    match hyprctl::monitors() {
+        Ok(monitors) => {
+            if let Some(mon_name) = resolve_monitor_name(trimmed, &monitors) {
+                if verbose {
+                    println!(" moving {} to monitor '{mon_name}'", target.label());
+                }
+                if let Err(err) =
+                    hyprctl::move_workspace_to_monitor(&target.hypr_rule_spec(), &mon_name)
+                {
+                    eprintln!(
+                        "warning: failed to move {} to monitor '{mon_name}': {err}",
+                        target.label()
+                    );
+                }
+            } else {
+                eprintln!(
+                    "warning: monitor '{trimmed}' not found (disconnected?); continuing on current monitor"
+                );
+            }
+        }
+        Err(err) => {
+            eprintln!("warning: failed to query monitors for target '{trimmed}': {err}");
+        }
+    }
 }
 
 fn resolve_active_workspace(verbose: bool) -> Result<(WorkspaceContext, Vec<Client>)> {
@@ -272,16 +426,23 @@ pub(crate) fn ensure_workspace_focus(target: &WorkspaceTarget, verbose: bool) ->
     ensure_target_active(target, verbose).map(|_| ())
 }
 
-pub(crate) fn resolve_launch_workspace(
-    ws: &Workset,
-    verbose: bool,
+fn resolve_entry_workspace(
+    entry: &EffectiveWorkspace,
+    opts: RunOptions,
+    did_switch_focus: &mut bool,
 ) -> Result<(WorkspaceTarget, WorkspaceContext)> {
-    if let Some(target) = workspace_override(ws) {
-        let ctx = ensure_target_active(&target, verbose)?;
+    if let Some(target) = workspace_override_from_option(entry.workspace.as_deref()) {
+        let needs_focus = !opts.silent || entry.layout.is_some() || target.is_special();
+        if needs_focus {
+            let ctx = ensure_target_active(&target, opts.verbose)?;
+            *did_switch_focus = true;
+            return Ok((target, ctx));
+        }
+        let ctx = target.context();
         return Ok((target, ctx));
     }
 
-    let (ctx, _) = resolve_active_workspace(verbose)?;
+    let (ctx, _) = resolve_active_workspace(opts.verbose)?;
     let target = WorkspaceTarget::from_context(&ctx);
     Ok((target, ctx))
 }
@@ -308,43 +469,107 @@ fn wait_for_target_workspace(target: &WorkspaceTarget, verbose: bool) -> Result<
     }
 }
 
-pub fn run_workset(ws: &Workset, verbose: bool, clean_policy: CleanPolicy) -> Result<()> {
-    let _launch_lock = acquire_launch_lock(verbose)?;
-    let (workspace_target, workspace_ctx) = resolve_launch_workspace(ws, verbose)?;
+pub fn run_workset(ws: &Workset, opts: RunOptions) -> Result<()> {
+    let _launch_lock = acquire_launch_lock(opts.verbose)?;
+    let effective_opts = RunOptions {
+        verbose: opts.verbose,
+        clean_policy: opts.clean_policy,
+        reuse: opts.reuse || ws.reuse,
+        silent: opts.silent || ws.silent,
+    };
 
-    match clean_workspace(&workspace_ctx, verbose, clean_policy)
-        .context("failed to clean target workspace before launch")?
-    {
-        WorkspaceCleanAction::Proceed => {}
-        WorkspaceCleanAction::Cancelled => {
-            println!("Launch cancelled: existing windows were kept open.");
-            return Ok(());
-        }
-    }
-
-    if let Some(layout) = &ws.layout {
-        println!("launching workset '{}' with layout...", ws.name);
-        run_layout(layout, ws, verbose, &workspace_ctx, &workspace_target)
-            .with_context(|| format!("failed to launch layout (id: {})", ws.id))?;
+    let orig_focus = if effective_opts.silent {
+        capture_original_focus()
     } else {
-        println!("launching workset '{}' (commands sequential)...", ws.name);
-        run_commands(ws, verbose, &workspace_target)
-            .with_context(|| format!("failed to run commands (id: {})", ws.id))?;
+        None
+    };
+
+    let mut did_switch_focus = false;
+    let entries = effective_workspaces(ws);
+    let mut global_claimed: HashSet<String> = HashSet::new();
+
+    let run_result = (|| -> Result<()> {
+        for entry in &entries {
+            let (workspace_target, workspace_ctx) =
+                resolve_entry_workspace(entry, effective_opts, &mut did_switch_focus)?;
+
+            if let Some(mon_spec) = entry.monitor.as_deref() {
+                apply_monitor_target(mon_spec, &workspace_target, effective_opts.verbose);
+            }
+
+            let preserve_addrs = if effective_opts.reuse {
+                let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
+                collect_reusable_addresses(entry, &clients, &global_claimed)
+            } else {
+                HashSet::new()
+            };
+
+            match clean_workspace(
+                &workspace_ctx,
+                effective_opts.verbose,
+                effective_opts.clean_policy,
+                &preserve_addrs,
+            )
+            .context("failed to clean target workspace before launch")?
+            {
+                WorkspaceCleanAction::Proceed => {}
+                WorkspaceCleanAction::Cancelled => {
+                    println!("Launch cancelled: existing windows were kept open.");
+                    return Ok(());
+                }
+            }
+
+            if let Some(layout) = &entry.layout {
+                println!("launching workset '{}' with layout...", entry.name);
+                run_layout(
+                    layout,
+                    entry,
+                    effective_opts,
+                    &workspace_ctx,
+                    &workspace_target,
+                    &mut global_claimed,
+                )
+                .with_context(|| format!("failed to launch layout (id: {})", entry.id))?;
+            } else {
+                println!(
+                    "launching workset '{}' (commands sequential)...",
+                    entry.name
+                );
+                run_commands(
+                    entry,
+                    effective_opts,
+                    &workspace_ctx,
+                    &workspace_target,
+                    &mut global_claimed,
+                )
+                .with_context(|| format!("failed to run commands (id: {})", entry.id))?;
+            }
+        }
+        Ok(())
+    })();
+
+    if effective_opts.silent
+        && did_switch_focus
+        && let Some(orig) = &orig_focus
+    {
+        restore_original_focus(orig, effective_opts.verbose);
     }
-    Ok(())
+
+    run_result
 }
 
 pub fn workspace_cleanup_status(target: Option<&Workset>) -> Result<WorkspaceCleanupStatus> {
+    let empty_preserve = HashSet::new();
     let state = if let Some(ws) = target {
         if let Some(target_workspace) = workspace_override(ws) {
             let context = target_workspace.context();
             let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
-            collect_workspace_state_with_clients(context, clients, false)?
+            collect_workspace_state_with_clients(context, clients, false, &empty_preserve)?
         } else {
-            collect_active_workspace_state(false)?
+            collect_active_workspace_state(false, &empty_preserve)?
         }
     } else {
-        collect_active_workspace_state(false)?
+        collect_active_workspace_state(false, &empty_preserve)?
     };
 
     Ok(WorkspaceCleanupStatus {
@@ -357,8 +582,9 @@ fn clean_workspace(
     target_context: &WorkspaceContext,
     verbose: bool,
     clean_policy: CleanPolicy,
+    preserve_addrs: &HashSet<String>,
 ) -> Result<WorkspaceCleanAction> {
-    let state = collect_workspace_state(target_context.clone(), verbose)?;
+    let state = collect_workspace_state(target_context.clone(), verbose, preserve_addrs)?;
     let label = state.context.label();
 
     if state.candidates.is_empty() {
@@ -435,21 +661,26 @@ fn clean_workspace(
 fn collect_workspace_state(
     context: WorkspaceContext,
     verbose: bool,
+    preserve_addrs: &HashSet<String>,
 ) -> Result<ActiveWorkspaceState> {
     let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
-    collect_workspace_state_with_clients(context, clients, verbose)
+    collect_workspace_state_with_clients(context, clients, verbose, preserve_addrs)
 }
 
-fn collect_active_workspace_state(verbose: bool) -> Result<ActiveWorkspaceState> {
+fn collect_active_workspace_state(
+    verbose: bool,
+    preserve_addrs: &HashSet<String>,
+) -> Result<ActiveWorkspaceState> {
     let (context, clients) =
         resolve_active_workspace(verbose).context("failed to resolve active workspace context")?;
-    collect_workspace_state_with_clients(context, clients, verbose)
+    collect_workspace_state_with_clients(context, clients, verbose, preserve_addrs)
 }
 
 fn collect_workspace_state_with_clients(
     context: WorkspaceContext,
     clients: Vec<Client>,
     verbose: bool,
+    preserve_addrs: &HashSet<String>,
 ) -> Result<ActiveWorkspaceState> {
     let self_pid = std::process::id() as i32;
     let ancestors = collect_ancestor_pids()?;
@@ -466,6 +697,12 @@ fn collect_workspace_state_with_clients(
         if ancestors.contains(&c.pid) {
             if verbose {
                 println!(" skipping self/parent window: {} ({})", c.class, c.pid);
+            }
+            continue;
+        }
+        if preserve_addrs.contains(&c.address) {
+            if verbose {
+                println!(" preserving reusable window: {} ({})", c.class, c.address);
             }
             continue;
         }
@@ -598,10 +835,14 @@ mod tests {
             name: "name".into(),
             desc: "".into(),
             workspace: Some("special:test".into()),
+            monitor: None,
             commands: vec![],
             cwd: None,
             env: HashMap::new(),
             layout: None,
+            workspaces: Vec::new(),
+            reuse: false,
+            silent: false,
         };
         let target = workspace_override(&ws).expect("should parse override");
         assert!(matches!(target.kind, WorkspaceTargetKind::Special(Some(ref n)) if n == "test"));
@@ -631,5 +872,120 @@ mod tests {
             id: 2,
             name: "beta".into(),
         }));
+    }
+
+    #[test]
+    fn workspace_target_hypr_rule_spec_covers_all_variants() {
+        assert_eq!(WorkspaceTarget::from_raw("5").hypr_rule_spec(), "5");
+        assert_eq!(
+            WorkspaceTarget::from_raw("name:dev").hypr_rule_spec(),
+            "name:dev"
+        );
+        assert_eq!(
+            WorkspaceTarget::from_raw("special").hypr_rule_spec(),
+            "special"
+        );
+        assert_eq!(
+            WorkspaceTarget::from_raw("special:notes").hypr_rule_spec(),
+            "special:notes"
+        );
+    }
+
+    #[test]
+    fn resolve_monitor_name_matches_name_and_description() {
+        let monitors = vec![
+            Monitor {
+                id: 0,
+                name: "eDP-1".into(),
+                description: "EDO EDO14.55".into(),
+                focused: false,
+                ..Default::default()
+            },
+            Monitor {
+                id: 1,
+                name: "DP-1".into(),
+                description: "Dell Inc. DELL U2723QE".into(),
+                focused: true,
+                ..Default::default()
+            },
+        ];
+
+        assert_eq!(
+            resolve_monitor_name("DP-1", &monitors).as_deref(),
+            Some("DP-1")
+        );
+        assert_eq!(
+            resolve_monitor_name("edp-1", &monitors).as_deref(),
+            Some("eDP-1")
+        );
+        assert_eq!(
+            resolve_monitor_name("u2723qe", &monitors).as_deref(),
+            Some("DP-1")
+        );
+        assert_eq!(
+            resolve_monitor_name("  EDO14.55  ", &monitors).as_deref(),
+            Some("eDP-1")
+        );
+        assert_eq!(resolve_monitor_name("HDMI-A-1", &monitors), None);
+        assert_eq!(resolve_monitor_name("   ", &monitors), None);
+    }
+
+    #[test]
+    fn effective_workspaces_merges_env_cwd_and_monitor() {
+        let mut ws_env = HashMap::new();
+        ws_env.insert("BASE".into(), "1".into());
+        ws_env.insert("SHARED".into(), "from_ws".into());
+
+        let mut entry_env = HashMap::new();
+        entry_env.insert("SHARED".into(), "from_entry".into());
+        entry_env.insert("ONLY_ENTRY".into(), "2".into());
+
+        let ws = Workset {
+            id: "multi".into(),
+            name: "Multi".into(),
+            desc: "".into(),
+            workspace: None,
+            monitor: Some("DP-1".into()),
+            commands: vec![],
+            cwd: Some(PathBuf::from("/ws")),
+            env: ws_env,
+            layout: None,
+            workspaces: vec![
+                crate::config::WorkspaceEntry {
+                    workspace: Some("1".into()),
+                    monitor: None,
+                    commands: vec!["firefox".into()],
+                    cwd: None,
+                    env: entry_env,
+                    layout: None,
+                },
+                crate::config::WorkspaceEntry {
+                    workspace: Some("2".into()),
+                    monitor: Some("eDP-1".into()),
+                    commands: vec!["code".into()],
+                    cwd: Some(PathBuf::from("/entry")),
+                    env: HashMap::new(),
+                    layout: None,
+                },
+            ],
+            reuse: false,
+            silent: false,
+        };
+
+        let entries = effective_workspaces(&ws);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].monitor.as_deref(), Some("DP-1"));
+        assert_eq!(entries[0].cwd, Some(PathBuf::from("/ws")));
+        assert_eq!(entries[0].env.get("BASE").map(String::as_str), Some("1"));
+        assert_eq!(
+            entries[0].env.get("SHARED").map(String::as_str),
+            Some("from_entry")
+        );
+        assert_eq!(
+            entries[0].env.get("ONLY_ENTRY").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(entries[1].monitor.as_deref(), Some("eDP-1"));
+        assert_eq!(entries[1].cwd, Some(PathBuf::from("/entry")));
     }
 }

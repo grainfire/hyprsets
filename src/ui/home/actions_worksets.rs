@@ -154,10 +154,14 @@ impl HomeApp {
             name: name.to_string(),
             desc: desc.to_string(),
             workspace: None,
+            monitor: None,
             commands: vec![],
             cwd: None,
             env: HashMap::new(),
             layout: None,
+            workspaces: Vec::new(),
+            reuse: false,
+            silent: false,
         };
         self.cfg.worksets.push(ws);
         let assigned = self.assign_workset_to_tab(id, form.selected_tab.as_deref());

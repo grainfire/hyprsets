@@ -7,7 +7,7 @@ mod ui;
 use anyhow::{Context, Result, anyhow};
 use clap::{ArgAction, Parser, Subcommand, ValueHint};
 use config::{AppConfig, Workset, default_config_path};
-use run::{CleanPolicy, run_workset as run_workset_launch};
+use run::{CleanPolicy, RunOptions, run_workset as run_workset_launch};
 use std::{
     path::{Path, PathBuf},
     process,
@@ -47,6 +47,12 @@ enum Command {
         /// Keep existing windows on the target workspace without prompting
         #[arg(long, conflicts_with = "clean")]
         keep: bool,
+        /// Reuse matching already-open windows instead of launching duplicates
+        #[arg(long)]
+        reuse: bool,
+        /// Launch without switching focus away from the current workspace
+        #[arg(long)]
+        silent: bool,
     },
     /// Open editor for a workset id
     Edit { id: String },
@@ -77,9 +83,20 @@ fn try_main() -> Result<()> {
         .with_context(|| format!("failed to load config at {}", config_path.display()))?;
 
     let result = match cli.command {
-        Some(Command::Run { id, clean, keep }) => {
-            let clean_policy = clean_policy_from_flags(clean, keep);
-            run_workset(&app_cfg, &id, cli.verbose > 0, clean_policy)
+        Some(Command::Run {
+            id,
+            clean,
+            keep,
+            reuse,
+            silent,
+        }) => {
+            let opts = RunOptions {
+                verbose: cli.verbose > 0,
+                clean_policy: clean_policy_from_flags(clean, keep),
+                reuse,
+                silent,
+            };
+            run_workset(&app_cfg, &id, opts)
         }
         Some(Command::Edit { id }) => edit_workset(config_path.as_path(), &id),
         Some(Command::Version) => unreachable!("version is handled earlier"),
@@ -110,7 +127,13 @@ fn run_interactive(mut app_cfg: AppConfig, config_path: &Path, verbose: bool) ->
                 } else {
                     CleanPolicy::Prompt
                 };
-                return run_workset(&cfg, &id, verbose, clean_policy);
+                let opts = RunOptions {
+                    verbose,
+                    clean_policy,
+                    reuse: false,
+                    silent: false,
+                };
+                return run_workset(&cfg, &id, opts);
             }
             HomeExit::Edit(id) => {
                 last_selected_id = Some(id.clone());
@@ -131,9 +154,9 @@ fn clean_policy_from_flags(clean: bool, keep: bool) -> CleanPolicy {
     }
 }
 
-fn run_workset(cfg: &AppConfig, id: &str, verbose: bool, clean_policy: CleanPolicy) -> Result<()> {
+fn run_workset(cfg: &AppConfig, id: &str, opts: RunOptions) -> Result<()> {
     let ws = find_workset(cfg, id)?;
-    run_workset_launch(ws, verbose, clean_policy)
+    run_workset_launch(ws, opts)
 }
 
 fn print_version() {
@@ -180,27 +203,53 @@ mod tests {
     fn cli_run_clean_policy_flags() {
         let cli_default = Cli::try_parse_from(["hyprsets", "run", "ws-1"]).unwrap();
         match cli_default.command {
-            Some(Command::Run { id, clean, keep }) => {
+            Some(Command::Run {
+                id,
+                clean,
+                keep,
+                reuse,
+                silent,
+            }) => {
                 assert_eq!(id, "ws-1");
                 assert_eq!(clean_policy_from_flags(clean, keep), CleanPolicy::Prompt);
+                assert!(!reuse);
+                assert!(!silent);
             }
             other => panic!("unexpected command: {other:?}"),
         }
 
         let cli_clean = Cli::try_parse_from(["hyprsets", "run", "ws-1", "--clean"]).unwrap();
         match cli_clean.command {
-            Some(Command::Run { id, clean, keep }) => {
+            Some(Command::Run {
+                id,
+                clean,
+                keep,
+                reuse,
+                silent,
+            }) => {
                 assert_eq!(id, "ws-1");
                 assert_eq!(clean_policy_from_flags(clean, keep), CleanPolicy::Clean);
+                assert!(!reuse);
+                assert!(!silent);
             }
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let cli_keep = Cli::try_parse_from(["hyprsets", "run", "ws-1", "--keep"]).unwrap();
+        let cli_keep =
+            Cli::try_parse_from(["hyprsets", "run", "ws-1", "--keep", "--reuse", "--silent"])
+                .unwrap();
         match cli_keep.command {
-            Some(Command::Run { id, clean, keep }) => {
+            Some(Command::Run {
+                id,
+                clean,
+                keep,
+                reuse,
+                silent,
+            }) => {
                 assert_eq!(id, "ws-1");
                 assert_eq!(clean_policy_from_flags(clean, keep), CleanPolicy::Keep);
+                assert!(reuse);
+                assert!(silent);
             }
             other => panic!("unexpected command: {other:?}"),
         }

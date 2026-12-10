@@ -40,6 +40,10 @@ pub enum AllTabPosition {
     Last,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Workset {
     pub id: String,
@@ -47,11 +51,37 @@ pub struct Workset {
     pub desc: String,
     #[serde(default)]
     pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<String>,
+    #[serde(default)]
     pub commands: Vec<String>,
     #[serde(default)]
     pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub layout: Option<LayoutNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<WorkspaceEntry>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reuse: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub silent: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<LayoutNode>,
 }
 
@@ -72,6 +102,10 @@ pub struct WindowSlot {
     pub env: HashMap<String, String>,
     #[serde(default)]
     pub wait_after_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_class: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +173,8 @@ impl AppConfig {
                 cwd: None,
                 env: HashMap::new(),
                 wait_after_ms: None,
+                group: Vec::new(),
+                match_class: None,
             })),
             right: Box::new(LayoutNode::Leaf(WindowSlot {
                 slot_id: 2,
@@ -148,6 +184,8 @@ impl AppConfig {
                 cwd: None,
                 env: HashMap::new(),
                 wait_after_ms: None,
+                group: Vec::new(),
+                match_class: None,
             })),
         });
 
@@ -156,15 +194,17 @@ impl AppConfig {
             name: "Sample Workset".into(),
             desc: "Code + Browser example".into(),
             workspace: Some(String::new()),
+            monitor: None,
             commands: vec![
                 String::from(r#"code -n "$HOME/ws/demo""#),
                 String::from(r#"omarchy-launch-browser --new-window "https://example.com""#),
-                String::from(r#"hyprctl dispatch movefocus l"#),
-                String::from(r#"hyprctl dispatch splitratio exact 1.2"#),
             ],
             cwd: None,
             env: HashMap::new(),
             layout: Some(layout),
+            workspaces: Vec::new(),
+            reuse: false,
+            silent: false,
         };
 
         Self {
@@ -274,5 +314,102 @@ mod tests {
         assert_eq!(entries, vec!["hyprsets.toml"]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_backward_compatible_with_v1_and_v2_toml() {
+        let legacy_toml = r#"
+version = 2
+
+[[tab]]
+id = "work"
+label = "Work"
+worksets = ["dev"]
+
+[[workset]]
+id = "dev"
+name = "Dev"
+desc = "Legacy workset"
+workspace = "2"
+commands = ["code", "firefox"]
+
+[workset.layout]
+type = "leaf"
+slot_id = 1
+command = "code"
+"#;
+        let cfg: AppConfig = toml::from_str(legacy_toml).expect("legacy TOML should parse");
+        assert_eq!(cfg.worksets.len(), 1);
+        let ws = &cfg.worksets[0];
+        assert_eq!(ws.monitor, None);
+        assert!(ws.workspaces.is_empty());
+        assert!(!ws.reuse);
+        assert!(!ws.silent);
+        match ws.layout.as_ref().unwrap() {
+            LayoutNode::Leaf(slot) => {
+                assert!(slot.group.is_empty());
+                assert_eq!(slot.match_class, None);
+            }
+            _ => panic!("expected leaf"),
+        }
+
+        let serialized = toml::to_string_pretty(&cfg).expect("serialization should succeed");
+        assert!(!serialized.contains("reuse = false"));
+        assert!(!serialized.contains("silent = false"));
+        assert!(!serialized.contains("monitor ="));
+    }
+
+    #[test]
+    fn config_parses_new_p2_fields_and_default_template_is_clean() {
+        let p2_toml = r#"
+version = 2
+
+[[workset]]
+id = "multi"
+name = "Multi"
+desc = "Multi-workspace with monitor, group, reuse, silent"
+monitor = "DP-1"
+reuse = true
+silent = true
+
+[[workset.workspaces]]
+workspace = "1"
+monitor = "eDP-1"
+commands = ["firefox"]
+
+[[workset.workspaces]]
+workspace = "name:code"
+
+[workset.workspaces.layout]
+type = "leaf"
+slot_id = 1
+command = "code"
+group = ["kitty", "btop"]
+match_class = "Code"
+"#;
+        let cfg: AppConfig = toml::from_str(p2_toml).expect("p2 TOML should parse");
+        let ws = &cfg.worksets[0];
+        assert_eq!(ws.monitor.as_deref(), Some("DP-1"));
+        assert!(ws.reuse);
+        assert!(ws.silent);
+        assert_eq!(ws.workspaces.len(), 2);
+        assert_eq!(ws.workspaces[0].workspace.as_deref(), Some("1"));
+        assert_eq!(ws.workspaces[0].monitor.as_deref(), Some("eDP-1"));
+        assert_eq!(ws.workspaces[0].commands, vec!["firefox"]);
+        match ws.workspaces[1].layout.as_ref().unwrap() {
+            LayoutNode::Leaf(slot) => {
+                assert_eq!(slot.group, vec!["kitty", "btop"]);
+                assert_eq!(slot.match_class.as_deref(), Some("Code"));
+            }
+            _ => panic!("expected leaf"),
+        }
+
+        let default_cfg = AppConfig::default_template();
+        let default_cmds = &default_cfg.worksets[0].commands;
+        assert_eq!(default_cmds.len(), 2);
+        assert!(
+            default_cmds.iter().all(|c| !c.contains("hyprctl dispatch")),
+            "default template must not contain obsolete hyprctl dispatch commands"
+        );
     }
 }

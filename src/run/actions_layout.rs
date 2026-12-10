@@ -1,4 +1,6 @@
 use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
     thread,
     time::{Duration, Instant},
 };
@@ -6,38 +8,426 @@ use std::{
 use anyhow::{Context, Result, bail};
 
 use crate::{
-    config::{LayoutNode, WindowSlot, Workset},
-    hyprctl,
+    config::{LayoutNode, WindowSlot},
+    hyprctl::{self, Client},
 };
 
 use super::{
-    HYPR_SPLIT_MAX, HYPR_SPLIT_MIN, SLOT_LAUNCH_DELAY, WINDOW_APPEAR_TIMEOUT, WINDOW_POLL_INTERVAL,
-    actions_workspace::{WorkspaceContext, WorkspaceTarget, ensure_workspace_focus},
+    DEFAULT_SETTLE_DELAY, HYPR_SPLIT_MAX, HYPR_SPLIT_MIN, SLOT_LAUNCH_DELAY, WINDOW_APPEAR_TIMEOUT,
+    WINDOW_POLL_INTERVAL,
+    actions_workspace::{
+        EffectiveWorkspace, RunOptions, WorkspaceContext, WorkspaceTarget, ensure_workspace_focus,
+    },
     build_exec_command,
 };
-use std::collections::HashSet;
+
+const GENERIC_TERMINALS: &[&str] = &[
+    "foot",
+    "alacritty",
+    "kitty",
+    "ghostty",
+    "com.mitchellh.ghostty",
+    "wezterm",
+    "xdg-terminal-exec",
+    "omarchy-launch-terminal",
+];
+
+fn transient_slot(command: &str) -> WindowSlot {
+    WindowSlot {
+        slot_id: 0,
+        command: command.to_string(),
+        cwd: None,
+        env: HashMap::new(),
+        wait_after_ms: None,
+        group: Vec::new(),
+        match_class: None,
+    }
+}
+
+fn tokenize_command(cmd: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for ch in cmd.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if ch.is_whitespace() && !in_single && !in_double {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((key, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn extract_launched_command(cmd: &str) -> Option<(String, Vec<String>)> {
+    let tokens = tokenize_command(cmd);
+    let mut idx = 0usize;
+
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if tok == "env" {
+            idx += 1;
+            continue;
+        }
+        if is_env_assignment(tok) {
+            idx += 1;
+            continue;
+        }
+        let base = Path::new(tok)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(tok);
+        if base == "uwsm-app" {
+            idx += 1;
+            while idx < tokens.len() {
+                let arg = tokens[idx].as_str();
+                if arg == "--" {
+                    idx += 1;
+                    break;
+                }
+                if arg.starts_with('-') {
+                    idx += 1;
+                    // Skip flag value for flags like -s/-t if not using =
+                    if matches!(arg, "-s" | "-t" | "-d" | "-a") && idx < tokens.len() {
+                        idx += 1;
+                    }
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        let exe = base.to_string();
+        let rest = tokens[idx + 1..].to_vec();
+        return Some((exe, rest));
+    }
+    None
+}
+
+fn extract_webapp_host_and_path(args: &[String]) -> Option<(String, Option<String>)> {
+    let url = args.iter().find(|a| !a.starts_with('-'))?;
+    let stripped = url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| url.trim().strip_prefix("http://"))
+        .unwrap_or(url.trim());
+    let without_query = stripped.split(['?', '#']).next().unwrap_or(stripped);
+    let (host_port, rest_path) = match without_query.split_once('/') {
+        Some((h, p)) => (h, p.trim_matches('/')),
+        None => (without_query, ""),
+    };
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or(host_port)
+        .trim()
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let first_seg = rest_path
+        .split('/')
+        .find(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    Some((host, first_seg))
+}
+
+pub(crate) fn find_reusable_client<'a>(
+    slot: &WindowSlot,
+    clients: &'a [Client],
+    claimed: &HashSet<String>,
+) -> Option<&'a Client> {
+    if let Some(pattern) = slot
+        .match_class
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        return clients.iter().find(|c| {
+            !claimed.contains(&c.address)
+                && (c.class.eq_ignore_ascii_case(pattern)
+                    || c.initial_class.eq_ignore_ascii_case(pattern))
+        });
+    }
+
+    let (exe, args) = extract_launched_command(&slot.command)?;
+    let exe_lower = exe.to_ascii_lowercase();
+
+    if GENERIC_TERMINALS.iter().any(|t| *t == exe_lower) {
+        return None;
+    }
+
+    if exe_lower == "omarchy-launch-webapp" {
+        let (host, path_seg) = extract_webapp_host_and_path(&args)?;
+        if let Some(seg) = &path_seg
+            && let Some(exact) = clients.iter().find(|c| {
+                if claimed.contains(&c.address) {
+                    return false;
+                }
+                let cls = c.class.to_ascii_lowercase();
+                let init = c.initial_class.to_ascii_lowercase();
+                (cls.contains(&host) && cls.contains(seg.as_str()))
+                    || (init.contains(&host) && init.contains(seg.as_str()))
+            })
+        {
+            return Some(exact);
+        }
+        return clients.iter().find(|c| {
+            if claimed.contains(&c.address) {
+                return false;
+            }
+            let cls = c.class.to_ascii_lowercase();
+            let init = c.initial_class.to_ascii_lowercase();
+            cls.contains(&host) || init.contains(&host)
+        });
+    }
+
+    let stripped = exe_lower.strip_suffix("-bin").unwrap_or(&exe_lower);
+    clients.iter().find(|c| {
+        if claimed.contains(&c.address) {
+            return false;
+        }
+        c.class.eq_ignore_ascii_case(&exe_lower)
+            || c.initial_class.eq_ignore_ascii_case(&exe_lower)
+            || c.class.eq_ignore_ascii_case(stripped)
+            || c.initial_class.eq_ignore_ascii_case(stripped)
+    })
+}
+
+pub(crate) fn collect_reusable_addresses(
+    entry: &EffectiveWorkspace,
+    clients: &[Client],
+    already_claimed: &HashSet<String>,
+) -> HashSet<String> {
+    let mut sim_claimed = already_claimed.clone();
+    let mut preserved = HashSet::new();
+
+    if let Some(layout) = &entry.layout {
+        collect_reusable_from_layout(layout, clients, &mut sim_claimed, &mut preserved);
+    } else {
+        for cmd in &entry.commands {
+            let slot = transient_slot(cmd);
+            if let Some(found) = find_reusable_client(&slot, clients, &sim_claimed) {
+                sim_claimed.insert(found.address.clone());
+                preserved.insert(found.address.clone());
+            }
+        }
+    }
+
+    preserved
+}
+
+fn collect_reusable_from_layout(
+    node: &LayoutNode,
+    clients: &[Client],
+    sim_claimed: &mut HashSet<String>,
+    preserved: &mut HashSet<String>,
+) {
+    match node {
+        LayoutNode::Leaf(slot) => {
+            if let Some(found) = find_reusable_client(slot, clients, sim_claimed) {
+                sim_claimed.insert(found.address.clone());
+                preserved.insert(found.address.clone());
+            }
+            for tab_cmd in &slot.group {
+                let tab_slot = transient_slot(tab_cmd);
+                if let Some(found) = find_reusable_client(&tab_slot, clients, sim_claimed) {
+                    sim_claimed.insert(found.address.clone());
+                    preserved.insert(found.address.clone());
+                }
+            }
+        }
+        LayoutNode::Split(split) => {
+            collect_reusable_from_layout(&split.left, clients, sim_claimed, preserved);
+            collect_reusable_from_layout(&split.right, clients, sim_claimed, preserved);
+        }
+    }
+}
+
+pub(crate) fn relative_direction_toward(from: &Client, to: &Client) -> &'static str {
+    let from_cx = from.at[0] as f64 + from.size[0] as f64 / 2.0;
+    let from_cy = from.at[1] as f64 + from.size[1] as f64 / 2.0;
+    let to_cx = to.at[0] as f64 + to.size[0] as f64 / 2.0;
+    let to_cy = to.at[1] as f64 + to.size[1] as f64 / 2.0;
+    let dx = to_cx - from_cx;
+    let dy = to_cy - from_cy;
+    if dx.abs() >= dy.abs() {
+        if dx >= 0.0 { "r" } else { "l" }
+    } else if dy >= 0.0 {
+        "d"
+    } else {
+        "u"
+    }
+}
+
+fn exec_on_target(exec: &str, workspace_target: &WorkspaceTarget, silent: bool) -> Result<()> {
+    if workspace_target.is_special() {
+        hyprctl::exec_cmd(exec)
+    } else {
+        hyprctl::exec_cmd_on_workspace(exec, &workspace_target.hypr_rule_spec(), silent)
+    }
+}
+
+fn refresh_global_known(global_known: &mut HashSet<String>) -> Result<()> {
+    let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
+    for c in clients {
+        global_known.insert(c.address);
+    }
+    Ok(())
+}
+
+fn wait_for_new_client(
+    workspace: &WorkspaceContext,
+    workspace_target: &WorkspaceTarget,
+    global_known: &mut HashSet<String>,
+    opts: RunOptions,
+    needs_focus: bool,
+) -> Result<String> {
+    let deadline = Instant::now() + WINDOW_APPEAR_TIMEOUT;
+    let mut first_log = true;
+    let label = workspace.label();
+
+    loop {
+        let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
+        if let Some(new_client) = clients
+            .into_iter()
+            .find(|c| !global_known.contains(&c.address))
+        {
+            let addr = new_client.address.clone();
+            global_known.insert(addr.clone());
+
+            if !workspace.matches(&new_client.workspace) {
+                if opts.verbose {
+                    println!(
+                        " window {} ({}) spawned on workspace '{}', moving to {}",
+                        addr, new_client.class, new_client.workspace.name, label
+                    );
+                }
+                let follow = !opts.silent || needs_focus;
+                hyprctl::move_window_to_workspace(
+                    &addr,
+                    &workspace_target.hypr_rule_spec(),
+                    follow,
+                )
+                .with_context(|| {
+                    format!(
+                        "failed to move window {addr} to {}",
+                        workspace_target.hypr_rule_spec()
+                    )
+                })?;
+                if follow {
+                    let _ = hyprctl::focus_window(&addr);
+                }
+            }
+            return Ok(addr);
+        }
+
+        if Instant::now() >= deadline {
+            bail!(
+                "{}: timed out after {:?} waiting for new window",
+                label,
+                WINDOW_APPEAR_TIMEOUT
+            );
+        }
+
+        if opts.verbose && first_log {
+            println!(" waiting for new window on {}...", label);
+            first_log = false;
+        }
+        thread::sleep(WINDOW_POLL_INTERVAL);
+    }
+}
 
 pub(crate) fn run_commands(
-    ws: &Workset,
-    verbose: bool,
+    entry: &EffectiveWorkspace,
+    opts: RunOptions,
+    workspace: &WorkspaceContext,
     workspace_target: &WorkspaceTarget,
+    claimed: &mut HashSet<String>,
 ) -> Result<()> {
-    let cmds = &ws.commands;
+    let cmds = &entry.commands;
     if cmds.is_empty() {
         println!("no commands to run");
         return Ok(());
     }
 
+    let mut global_known: HashSet<String> = HashSet::new();
+    refresh_global_known(&mut global_known)?;
+
     for (idx, cmd) in cmds.iter().enumerate() {
-        ensure_workspace_focus(workspace_target, verbose)?;
-        if verbose {
+        if opts.reuse {
+            let slot = transient_slot(cmd);
+            let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
+            if let Some(reused) = find_reusable_client(&slot, &clients, claimed) {
+                let addr = reused.address.clone();
+                claimed.insert(addr.clone());
+                global_known.insert(addr.clone());
+                println!(" reuse: {cmd} -> {} ({addr})", reused.class);
+                if !workspace.matches(&reused.workspace) {
+                    hyprctl::move_window_to_workspace(
+                        &addr,
+                        &workspace_target.hypr_rule_spec(),
+                        !opts.silent,
+                    )
+                    .with_context(|| format!("failed to move reused window {addr}"))?;
+                }
+                if !opts.silent {
+                    let _ = hyprctl::focus_window(&addr);
+                }
+                continue;
+            }
+        }
+
+        if !opts.silent {
+            ensure_workspace_focus(workspace_target, opts.verbose)?;
+        }
+        refresh_global_known(&mut global_known)?;
+
+        if opts.verbose {
             println!(" exec[{idx}]: {cmd}");
         } else {
             println!(" exec: {cmd}");
         }
-        let exec = build_exec_command(cmd, ws.cwd.as_deref(), [&ws.env])
+        let exec = build_exec_command(cmd, entry.cwd.as_deref(), [&entry.env])
             .with_context(|| format!("invalid exec configuration for command: {cmd}"))?;
-        hyprctl::exec_cmd(&exec).with_context(|| format!("failed to exec command: {cmd}"))?;
+        exec_on_target(&exec, workspace_target, opts.silent)
+            .with_context(|| format!("failed to exec command: {cmd}"))?;
         if idx + 1 < cmds.len() {
             println!(
                 " waiting {} before next command...",
@@ -49,83 +439,74 @@ pub(crate) fn run_commands(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+struct LayoutRunState<'a> {
+    entry: &'a EffectiveWorkspace,
+    opts: RunOptions,
+    workspace: &'a WorkspaceContext,
+    workspace_target: &'a WorkspaceTarget,
+    launched: usize,
+    total_slots: usize,
+    known_clients: HashSet<String>,
+    global_known: HashSet<String>,
+    launched_slots: HashSet<u32>,
+    claimed: &'a mut HashSet<String>,
+}
+
 pub(crate) fn run_layout(
     node: &LayoutNode,
-    ws: &Workset,
-    verbose: bool,
+    entry: &EffectiveWorkspace,
+    opts: RunOptions,
     workspace: &WorkspaceContext,
     workspace_target: &WorkspaceTarget,
+    claimed: &mut HashSet<String>,
 ) -> Result<()> {
     let current_clients = hyprctl::clients().context("failed to list Hyprland clients")?;
-    let mut known_clients: HashSet<String> = current_clients
+    let known_clients: HashSet<String> = current_clients
         .iter()
         .filter(|c| workspace.matches(&c.workspace))
         .map(|c| c.address.clone())
         .collect();
-    let base_clients = known_clients.len();
-    let total_slots = count_slots(node);
-    let mut launched = 0usize;
-    let mut launched_slots = HashSet::new();
-    let mut pending_ratio = None;
-    run_layout_inner(
-        node,
-        ws,
-        verbose,
-        &mut launched,
-        total_slots,
+    let global_known: HashSet<String> = current_clients.into_iter().map(|c| c.address).collect();
+
+    let mut state = LayoutRunState {
+        entry,
+        opts,
         workspace,
-        base_clients,
-        &mut pending_ratio,
         workspace_target,
-        &mut known_clients,
-        &mut launched_slots,
-    )?;
+        launched: 0,
+        total_slots: count_slots(node),
+        known_clients,
+        global_known,
+        launched_slots: HashSet::new(),
+        claimed,
+    };
+
+    let mut pending_ratio = None;
+    run_layout_inner(node, &mut state, &mut pending_ratio)?;
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_layout_inner(
     node: &LayoutNode,
-    ws: &Workset,
-    verbose: bool,
-    launched: &mut usize,
-    total_slots: usize,
-    workspace: &WorkspaceContext,
-    base_clients: usize,
+    state: &mut LayoutRunState<'_>,
     pending_ratio: &mut Option<f32>,
-    workspace_target: &WorkspaceTarget,
-    known_clients: &mut HashSet<String>,
-    launched_slots: &mut HashSet<u32>,
 ) -> Result<Option<String>> {
     match node {
         LayoutNode::Leaf(slot) => {
-            if !launched_slots.insert(slot.slot_id) {
-                return Ok(active_address_on_workspace(workspace));
+            if !state.launched_slots.insert(slot.slot_id) {
+                return Ok(active_address_on_workspace(state.workspace));
             }
-            ensure_workspace_focus(workspace_target, verbose)?;
-            println!(" slot #{} exec: {}", slot.slot_id, slot.command);
-            let cwd = slot.cwd.as_deref().or(ws.cwd.as_deref());
-            let exec = build_exec_command(&slot.command, cwd, [&ws.env, &slot.env]).with_context(
-                || format!("invalid exec configuration for slot #{}", slot.slot_id),
-            )?;
-            hyprctl::exec_cmd(&exec)
-                .with_context(|| format!("failed to exec slot #{} command", slot.slot_id))?;
-            *launched += 1;
-            let target_clients = base_clients + *launched;
-            wait_for_clients_on_workspace(workspace, target_clients, verbose, workspace_target)?;
+            ensure_workspace_focus(state.workspace_target, state.opts.verbose)?;
 
-            if let Some(ratio) = pending_ratio.take() {
-                apply_split_ratio(ratio, verbose);
+            let anchor = acquire_slot_window(slot, state, pending_ratio)?;
+
+            if !slot.group.is_empty()
+                && let Some(anchor_addr) = &anchor
+            {
+                attach_group_tabs(slot, anchor_addr, state)?;
             }
 
-            let anchor = newly_added_address(workspace, known_clients)
-                .or_else(|| active_address_on_workspace(workspace));
-            if let Some(addr) = &anchor {
-                known_clients.insert(addr.clone());
-            }
-
-            let remaining = total_slots.saturating_sub(*launched);
+            let remaining = state.total_slots.saturating_sub(state.launched);
             if remaining > 0 {
                 let launch_delay = slot_launch_delay(slot);
                 println!(
@@ -144,7 +525,7 @@ fn run_layout_inner(
         }
         LayoutNode::Split(split) => {
             let hypr_ratio = to_hypr_split_ratio(split.ratio);
-            if verbose {
+            if state.opts.verbose {
                 let dir = match split.direction {
                     crate::config::SplitDirection::Horizontal => "horizontal",
                     crate::config::SplitDirection::Vertical => "vertical",
@@ -156,44 +537,25 @@ fn run_layout_inner(
             }
             let (left_anchor, left_was_split) = match &*split.left {
                 LayoutNode::Split(_) => {
-                    let anchor = run_left_anchor(
-                        &split.left,
-                        ws,
-                        verbose,
-                        launched,
-                        total_slots,
-                        workspace,
-                        base_clients,
-                        pending_ratio,
-                        workspace_target,
-                        known_clients,
-                        launched_slots,
-                    )?;
+                    let anchor = run_left_anchor(&split.left, state, pending_ratio)?;
                     (anchor, true)
                 }
                 _ => {
-                    let anchor = run_layout_inner(
-                        &split.left,
-                        ws,
-                        verbose,
-                        launched,
-                        total_slots,
-                        workspace,
-                        base_clients,
-                        pending_ratio,
-                        workspace_target,
-                        known_clients,
-                        launched_slots,
-                    )?;
+                    let anchor = run_layout_inner(&split.left, state, pending_ratio)?;
                     (anchor, false)
                 }
             };
             if let Some(addr) = left_anchor.clone() {
-                focus_window(addr, workspace, verbose, workspace_target)?;
+                focus_window(
+                    addr,
+                    state.workspace,
+                    state.opts.verbose,
+                    state.workspace_target,
+                )?;
             } else {
-                ensure_workspace_focus(workspace_target, verbose)?;
+                ensure_workspace_focus(state.workspace_target, state.opts.verbose)?;
             }
-            if verbose {
+            if state.opts.verbose {
                 println!(
                     " preselecting split direction: {}",
                     hyprctl::format_layout_preselect(split.direction)
@@ -203,41 +565,20 @@ fn run_layout_inner(
                 eprintln!(" split preselect skipped: {err}");
             }
             let mut right_pending = Some(hypr_ratio);
-            let right_anchor = run_layout_inner(
-                &split.right,
-                ws,
-                verbose,
-                launched,
-                total_slots,
-                workspace,
-                base_clients,
-                &mut right_pending,
-                workspace_target,
-                known_clients,
-                launched_slots,
-            )?;
+            let right_anchor = run_layout_inner(&split.right, state, &mut right_pending)?;
 
-            let target_clients = base_clients + *launched;
-            wait_for_clients_on_workspace(workspace, target_clients, verbose, workspace_target)?;
             let remaining_left = if left_was_split {
                 if let Some(addr) = left_anchor.clone() {
-                    focus_window(addr, workspace, verbose, workspace_target)?;
+                    focus_window(
+                        addr,
+                        state.workspace,
+                        state.opts.verbose,
+                        state.workspace_target,
+                    )?;
                 } else {
-                    ensure_workspace_focus(workspace_target, verbose)?;
+                    ensure_workspace_focus(state.workspace_target, state.opts.verbose)?;
                 }
-                run_layout_inner(
-                    &split.left,
-                    ws,
-                    verbose,
-                    launched,
-                    total_slots,
-                    workspace,
-                    base_clients,
-                    pending_ratio,
-                    workspace_target,
-                    known_clients,
-                    launched_slots,
-                )?
+                run_layout_inner(&split.left, state, pending_ratio)?
             } else {
                 None
             };
@@ -246,10 +587,232 @@ fn run_layout_inner(
     }
 }
 
+fn acquire_slot_window(
+    slot: &WindowSlot,
+    state: &mut LayoutRunState<'_>,
+    pending_ratio: &mut Option<f32>,
+) -> Result<Option<String>> {
+    if state.opts.reuse {
+        let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
+        if let Some(reused) = find_reusable_client(slot, &clients, state.claimed) {
+            let addr = reused.address.clone();
+            println!(
+                " slot #{} reuse: {} -> {} ({addr})",
+                slot.slot_id, slot.command, reused.class
+            );
+            state.claimed.insert(addr.clone());
+            state.known_clients.insert(addr.clone());
+            state.global_known.insert(addr.clone());
+            state.launched += 1;
+
+            if !state.workspace.matches(&reused.workspace) {
+                hyprctl::move_window_to_workspace(
+                    &addr,
+                    &state.workspace_target.hypr_rule_spec(),
+                    true,
+                )
+                .with_context(|| {
+                    format!(
+                        "failed to move reused window {addr} for slot #{}",
+                        slot.slot_id
+                    )
+                })?;
+            }
+            focus_window(
+                addr.clone(),
+                state.workspace,
+                state.opts.verbose,
+                state.workspace_target,
+            )?;
+            if let Some(ratio) = pending_ratio.take() {
+                apply_split_ratio(ratio, state.opts.verbose);
+            }
+            return Ok(Some(addr));
+        }
+    }
+
+    println!(" slot #{} exec: {}", slot.slot_id, slot.command);
+    refresh_global_known(&mut state.global_known)?;
+
+    let cwd = slot.cwd.as_deref().or(state.entry.cwd.as_deref());
+    let exec = build_exec_command(&slot.command, cwd, [&state.entry.env, &slot.env])
+        .with_context(|| format!("invalid exec configuration for slot #{}", slot.slot_id))?;
+    exec_on_target(&exec, state.workspace_target, state.opts.silent)
+        .with_context(|| format!("failed to exec slot #{} command", slot.slot_id))?;
+    state.launched += 1;
+
+    let addr = wait_for_new_client(
+        state.workspace,
+        state.workspace_target,
+        &mut state.global_known,
+        state.opts,
+        true,
+    )?;
+    state.claimed.insert(addr.clone());
+    state.known_clients.insert(addr.clone());
+
+    if let Some(ratio) = pending_ratio.take() {
+        let _ = focus_window(
+            addr.clone(),
+            state.workspace,
+            state.opts.verbose,
+            state.workspace_target,
+        );
+        apply_split_ratio(ratio, state.opts.verbose);
+    }
+
+    Ok(Some(addr))
+}
+
+fn attach_group_tabs(
+    slot: &WindowSlot,
+    anchor_addr: &str,
+    state: &mut LayoutRunState<'_>,
+) -> Result<()> {
+    focus_window(
+        anchor_addr.to_string(),
+        state.workspace,
+        state.opts.verbose,
+        state.workspace_target,
+    )?;
+
+    let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
+    let already_grouped = clients
+        .iter()
+        .find(|c| c.address == anchor_addr)
+        .map(|c| !c.grouped.is_empty())
+        .unwrap_or(false);
+    if !already_grouped {
+        if state.opts.verbose {
+            println!(
+                " wrapping slot #{} anchor {anchor_addr} in a tab group",
+                slot.slot_id
+            );
+        }
+        hyprctl::toggle_group()
+            .with_context(|| format!("failed to toggle group on slot #{}", slot.slot_id))?;
+    }
+
+    for (tab_idx, tab_cmd) in slot.group.iter().enumerate() {
+        if state.opts.reuse {
+            let tab_slot = transient_slot(tab_cmd);
+            let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
+            if let Some(reused) = find_reusable_client(&tab_slot, &clients, state.claimed) {
+                let tab_addr = reused.address.clone();
+                println!(
+                    " slot #{} group[{}] reuse: {} -> {} ({tab_addr})",
+                    slot.slot_id, tab_idx, tab_cmd, reused.class
+                );
+                state.claimed.insert(tab_addr.clone());
+                state.known_clients.insert(tab_addr.clone());
+                state.global_known.insert(tab_addr.clone());
+                if !state.workspace.matches(&reused.workspace) {
+                    hyprctl::move_window_to_workspace(
+                        &tab_addr,
+                        &state.workspace_target.hypr_rule_spec(),
+                        true,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "failed to move reused group window {tab_addr} for slot #{}",
+                            slot.slot_id
+                        )
+                    })?;
+                }
+                ensure_tab_grouped(
+                    &tab_addr,
+                    anchor_addr,
+                    state.workspace,
+                    state.workspace_target,
+                    state.opts.verbose,
+                )?;
+                continue;
+            }
+        }
+
+        focus_window(
+            anchor_addr.to_string(),
+            state.workspace,
+            state.opts.verbose,
+            state.workspace_target,
+        )?;
+        refresh_global_known(&mut state.global_known)?;
+
+        println!(
+            " slot #{} group[{}] exec: {}",
+            slot.slot_id, tab_idx, tab_cmd
+        );
+        let cwd = slot.cwd.as_deref().or(state.entry.cwd.as_deref());
+        let exec =
+            build_exec_command(tab_cmd, cwd, [&state.entry.env, &slot.env]).with_context(|| {
+                format!(
+                    "invalid exec configuration for slot #{} group[{tab_idx}]",
+                    slot.slot_id
+                )
+            })?;
+        exec_on_target(&exec, state.workspace_target, state.opts.silent).with_context(|| {
+            format!(
+                "failed to exec slot #{} group[{tab_idx}] command",
+                slot.slot_id
+            )
+        })?;
+
+        let tab_addr = wait_for_new_client(
+            state.workspace,
+            state.workspace_target,
+            &mut state.global_known,
+            state.opts,
+            true,
+        )?;
+        state.claimed.insert(tab_addr.clone());
+        state.known_clients.insert(tab_addr.clone());
+
+        ensure_tab_grouped(
+            &tab_addr,
+            anchor_addr,
+            state.workspace,
+            state.workspace_target,
+            state.opts.verbose,
+        )?;
+    }
+
+    Ok(())
+}
+
+fn ensure_tab_grouped(
+    tab_addr: &str,
+    anchor_addr: &str,
+    workspace: &WorkspaceContext,
+    workspace_target: &WorkspaceTarget,
+    verbose: bool,
+) -> Result<()> {
+    let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
+    let Some(anchor_client) = clients.iter().find(|c| c.address == anchor_addr) else {
+        return Ok(());
+    };
+    if anchor_client.grouped.iter().any(|addr| addr == tab_addr) {
+        return Ok(());
+    }
+    let Some(tab_client) = clients.iter().find(|c| c.address == tab_addr) else {
+        return Ok(());
+    };
+    let dir = relative_direction_toward(tab_client, anchor_client);
+    if verbose {
+        println!(
+            " moving tab window {tab_addr} into anchor {anchor_addr} group (direction: {dir})"
+        );
+    }
+    focus_window(tab_addr.to_string(), workspace, verbose, workspace_target)?;
+    if let Err(err) = hyprctl::move_window_into_group(dir) {
+        eprintln!("warning: failed to move window {tab_addr} into group ({dir}): {err}");
+    }
+    Ok(())
+}
+
 fn slot_launch_delay(slot: &WindowSlot) -> Duration {
     slot.wait_after_ms
         .map(Duration::from_millis)
-        .unwrap_or(SLOT_LAUNCH_DELAY)
+        .unwrap_or(DEFAULT_SETTLE_DELAY)
 }
 
 fn format_delay(delay: Duration) -> String {
@@ -316,99 +879,14 @@ fn active_address_on_workspace(workspace: &WorkspaceContext) -> Option<String> {
         .map(|c| c.address)
 }
 
-fn newly_added_address(workspace: &WorkspaceContext, known: &HashSet<String>) -> Option<String> {
-    hyprctl::clients().ok().and_then(|clients| {
-        clients
-            .into_iter()
-            .filter(|c| workspace.matches(&c.workspace))
-            .map(|c| c.address)
-            .find(|addr| !known.contains(addr))
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
 fn run_left_anchor(
     node: &LayoutNode,
-    ws: &Workset,
-    verbose: bool,
-    launched: &mut usize,
-    total_slots: usize,
-    workspace: &WorkspaceContext,
-    base_clients: usize,
+    state: &mut LayoutRunState<'_>,
     pending_ratio: &mut Option<f32>,
-    workspace_target: &WorkspaceTarget,
-    known_clients: &mut HashSet<String>,
-    launched_slots: &mut HashSet<u32>,
 ) -> Result<Option<String>> {
     match node {
-        LayoutNode::Leaf(_) => run_layout_inner(
-            node,
-            ws,
-            verbose,
-            launched,
-            total_slots,
-            workspace,
-            base_clients,
-            pending_ratio,
-            workspace_target,
-            known_clients,
-            launched_slots,
-        ),
-        LayoutNode::Split(split) => run_left_anchor(
-            &split.left,
-            ws,
-            verbose,
-            launched,
-            total_slots,
-            workspace,
-            base_clients,
-            pending_ratio,
-            workspace_target,
-            known_clients,
-            launched_slots,
-        ),
-    }
-}
-
-fn wait_for_clients_on_workspace(
-    workspace: &WorkspaceContext,
-    target: usize,
-    verbose: bool,
-    workspace_target: &WorkspaceTarget,
-) -> Result<()> {
-    let deadline = Instant::now() + WINDOW_APPEAR_TIMEOUT;
-    let mut first_log = true;
-    let label = workspace.label();
-    loop {
-        ensure_workspace_focus(workspace_target, verbose)?;
-        let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
-        let count = clients
-            .iter()
-            .filter(|c| workspace.matches(&c.workspace))
-            .count();
-
-        if count >= target {
-            if verbose {
-                println!(" {}: clients ready ({}/{})", label, count, target);
-            }
-            return Ok(());
-        }
-
-        if Instant::now() >= deadline {
-            bail!(
-                "{}: timed out after {:?} waiting for clients ({}/{})",
-                label,
-                WINDOW_APPEAR_TIMEOUT,
-                count,
-                target
-            );
-        }
-
-        if verbose && first_log {
-            println!(" waiting for windows... {}: {}/{}", label, count, target);
-            first_log = false;
-        }
-        thread::sleep(WINDOW_POLL_INTERVAL);
+        LayoutNode::Leaf(_) => run_layout_inner(node, state, pending_ratio),
+        LayoutNode::Split(split) => run_left_anchor(&split.left, state, pending_ratio),
     }
 }
 
@@ -417,6 +895,27 @@ mod tests {
     use super::*;
     use crate::config::SplitDirection;
     use std::time::Duration;
+
+    fn sample_slot(slot_id: u32, command: &str) -> WindowSlot {
+        WindowSlot {
+            slot_id,
+            command: command.into(),
+            cwd: None,
+            env: Default::default(),
+            wait_after_ms: None,
+            group: Vec::new(),
+            match_class: None,
+        }
+    }
+
+    fn sample_client(address: &str, class: &str, initial_class: &str) -> Client {
+        Client {
+            address: address.into(),
+            class: class.into(),
+            initial_class: initial_class.into(),
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn hypr_split_ratio_clamps_bounds() {
@@ -430,30 +929,12 @@ mod tests {
         let layout = LayoutNode::Split(crate::config::SplitNode {
             direction: SplitDirection::Horizontal,
             ratio: 0.5,
-            left: Box::new(LayoutNode::Leaf(crate::config::WindowSlot {
-                slot_id: 1,
-                command: "a".into(),
-                cwd: None,
-                env: Default::default(),
-                wait_after_ms: None,
-            })),
+            left: Box::new(LayoutNode::Leaf(sample_slot(1, "a"))),
             right: Box::new(LayoutNode::Split(crate::config::SplitNode {
                 direction: SplitDirection::Vertical,
                 ratio: 0.5,
-                left: Box::new(LayoutNode::Leaf(crate::config::WindowSlot {
-                    slot_id: 2,
-                    command: "b".into(),
-                    cwd: None,
-                    env: Default::default(),
-                    wait_after_ms: None,
-                })),
-                right: Box::new(LayoutNode::Leaf(crate::config::WindowSlot {
-                    slot_id: 3,
-                    command: "c".into(),
-                    cwd: None,
-                    env: Default::default(),
-                    wait_after_ms: None,
-                })),
+                left: Box::new(LayoutNode::Leaf(sample_slot(2, "b"))),
+                right: Box::new(LayoutNode::Leaf(sample_slot(3, "c"))),
             })),
         });
         assert_eq!(count_slots(&layout), 3);
@@ -461,14 +942,8 @@ mod tests {
 
     #[test]
     fn slot_launch_delay_prefers_override() {
-        let mut slot = crate::config::WindowSlot {
-            slot_id: 1,
-            command: "cmd".into(),
-            cwd: None,
-            env: Default::default(),
-            wait_after_ms: None,
-        };
-        assert_eq!(slot_launch_delay(&slot), SLOT_LAUNCH_DELAY);
+        let mut slot = sample_slot(1, "cmd");
+        assert_eq!(slot_launch_delay(&slot), DEFAULT_SETTLE_DELAY);
 
         slot.wait_after_ms = Some(2_500);
         assert_eq!(slot_launch_delay(&slot), Duration::from_millis(2_500));
@@ -481,5 +956,150 @@ mod tests {
         assert_eq!(format_delay(Duration::from_millis(999)), "999ms");
         assert_eq!(format_delay(Duration::from_millis(1_000)), "1.00s");
         assert_eq!(format_delay(Duration::from_millis(1_001)), "1.00s");
+    }
+
+    #[test]
+    fn find_reusable_client_matches_explicit_match_class_and_skips_claimed() {
+        let clients = vec![
+            sample_client("0x1", "kitty", "kitty"),
+            sample_client("0x2", "kitty", "kitty"),
+            sample_client("0x3", "org.gnome.Nautilus", "nautilus"),
+        ];
+        let mut slot = sample_slot(1, "kitty");
+        slot.match_class = Some("KITTY".into());
+
+        let mut claimed = HashSet::new();
+        let first = find_reusable_client(&slot, &clients, &claimed).expect("should match 0x1");
+        assert_eq!(first.address, "0x1");
+
+        claimed.insert("0x1".into());
+        let second = find_reusable_client(&slot, &clients, &claimed).expect("should match 0x2");
+        assert_eq!(second.address, "0x2");
+
+        claimed.insert("0x2".into());
+        assert!(find_reusable_client(&slot, &clients, &claimed).is_none());
+
+        let mut init_slot = sample_slot(2, "nautilus");
+        init_slot.match_class = Some("nautilus".into());
+        let matched = find_reusable_client(&init_slot, &clients, &HashSet::new())
+            .expect("should match initial_class");
+        assert_eq!(matched.address, "0x3");
+    }
+
+    #[test]
+    fn find_reusable_client_excludes_generic_terminals_without_match_class() {
+        let clients = vec![
+            sample_client("0x1", "foot", "foot"),
+            sample_client("0x2", "Alacritty", "Alacritty"),
+            sample_client("0x3", "kitty", "kitty"),
+            sample_client("0x4", "com.mitchellh.ghostty", "com.mitchellh.ghostty"),
+            sample_client("0x5", "wezterm", "wezterm"),
+        ];
+        let claimed = HashSet::new();
+
+        for cmd in [
+            "foot",
+            "alacritty",
+            "kitty -e htop",
+            "ghostty",
+            "com.mitchellh.ghostty",
+            "wezterm start",
+            "xdg-terminal-exec",
+            "omarchy-launch-terminal",
+            "uwsm-app -- xdg-terminal-exec",
+            "env TERM=xterm uwsm-app -- kitty",
+        ] {
+            let slot = sample_slot(1, cmd);
+            assert!(
+                find_reusable_client(&slot, &clients, &claimed).is_none(),
+                "generic terminal command {cmd:?} must not auto-reuse without match_class"
+            );
+        }
+    }
+
+    #[test]
+    fn find_reusable_client_matches_webapp_url_and_executable_basename() {
+        let clients = vec![
+            sample_client(
+                "0xa",
+                "chrome-github.com__org_repo-Default",
+                "chrome-github.com__org_repo-Default",
+            ),
+            sample_client("0xb", "Code", "code"),
+            sample_client("0xc", "firefox", "firefox"),
+        ];
+        let claimed = HashSet::new();
+
+        let webapp_slot = sample_slot(1, r#"omarchy-launch-webapp "https://github.com/org/repo""#);
+        assert_eq!(
+            find_reusable_client(&webapp_slot, &clients, &claimed)
+                .expect("should match webapp")
+                .address,
+            "0xa"
+        );
+
+        let code_slot = sample_slot(2, r#"env FOO=1 uwsm-app -- /usr/bin/code-bin -n ~/ws"#);
+        assert_eq!(
+            find_reusable_client(&code_slot, &clients, &claimed)
+                .expect("should strip -bin and match code")
+                .address,
+            "0xb"
+        );
+
+        let ff_slot = sample_slot(3, "firefox --new-window https://example.com");
+        assert_eq!(
+            find_reusable_client(&ff_slot, &clients, &claimed)
+                .expect("should match firefox")
+                .address,
+            "0xc"
+        );
+    }
+
+    #[test]
+    fn relative_direction_toward_computes_cardinal_direction() {
+        let anchor = Client {
+            at: [0, 0],
+            size: [1000, 1000],
+            ..Default::default()
+        };
+        let right_of_anchor = Client {
+            at: [1000, 0],
+            size: [1000, 1000],
+            ..Default::default()
+        };
+        let below_anchor = Client {
+            at: [0, 1000],
+            size: [1000, 1000],
+            ..Default::default()
+        };
+        assert_eq!(relative_direction_toward(&right_of_anchor, &anchor), "l");
+        assert_eq!(relative_direction_toward(&anchor, &right_of_anchor), "r");
+        assert_eq!(relative_direction_toward(&below_anchor, &anchor), "u");
+        assert_eq!(relative_direction_toward(&anchor, &below_anchor), "d");
+    }
+
+    #[test]
+    fn collect_reusable_addresses_preserves_layout_and_group_matches() {
+        let mut slot = sample_slot(1, "code -n ~/ws");
+        slot.group = vec!["firefox".into()];
+        let entry = EffectiveWorkspace {
+            id: "dev".into(),
+            name: "Dev".into(),
+            workspace: Some("2".into()),
+            monitor: None,
+            commands: vec![],
+            cwd: None,
+            env: HashMap::new(),
+            layout: Some(LayoutNode::Leaf(slot)),
+        };
+        let clients = vec![
+            sample_client("0x1", "Code", "code"),
+            sample_client("0x2", "firefox", "firefox"),
+            sample_client("0x3", "kitty", "kitty"),
+        ];
+        let preserved = collect_reusable_addresses(&entry, &clients, &HashSet::new());
+        assert!(preserved.contains("0x1"));
+        assert!(preserved.contains("0x2"));
+        assert!(!preserved.contains("0x3"));
     }
 }

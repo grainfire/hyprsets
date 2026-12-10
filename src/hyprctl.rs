@@ -21,8 +21,14 @@ pub struct Client {
     pub address: String,
     pub workspace: WorkspaceBasic,
     pub class: String,
+    pub initial_class: String,
     pub title: String,
     pub pid: i32,
+    pub at: [i32; 2],
+    pub size: [i32; 2],
+    pub floating: bool,
+    pub grouped: Vec<String>,
+    pub monitor: i32,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -30,6 +36,7 @@ pub struct Client {
 pub struct Monitor {
     pub id: i32,
     pub name: String,
+    pub description: String,
     pub focused: bool,
     pub active_workspace: WorkspaceBasic,
     pub special_workspace: WorkspaceBasic,
@@ -64,6 +71,11 @@ pub fn active_client() -> Result<Option<Client>> {
     parse_active_client(&raw)
 }
 
+pub fn monitors() -> Result<Vec<Monitor>> {
+    let raw = run_hyprctl(&["monitors", "-j"])?;
+    parse_monitors(&raw)
+}
+
 pub fn active_monitor() -> Result<Monitor> {
     let raw = run_hyprctl(&["monitors", "-j"])?;
     parse_active_monitor(&raw)
@@ -71,6 +83,10 @@ pub fn active_monitor() -> Result<Monitor> {
 
 pub fn parse_clients(raw: &str) -> Result<Vec<Client>> {
     serde_json::from_str(raw).context("failed to parse hyprctl clients -j output")
+}
+
+pub fn parse_monitors(raw: &str) -> Result<Vec<Monitor>> {
+    serde_json::from_str(raw).context("failed to parse hyprctl monitors -j output")
 }
 
 pub fn parse_active_client(raw: &str) -> Result<Option<Client>> {
@@ -87,8 +103,7 @@ pub fn parse_active_client(raw: &str) -> Result<Option<Client>> {
 }
 
 pub fn parse_active_monitor(raw: &str) -> Result<Monitor> {
-    let monitors: Vec<Monitor> =
-        serde_json::from_str(raw).context("failed to parse hyprctl monitors -j output")?;
+    let monitors = parse_monitors(raw)?;
     if let Some(focused) = monitors.iter().find(|m| m.focused) {
         return Ok(focused.clone());
     }
@@ -121,6 +136,49 @@ pub fn format_eval_dispatch(expr: &str) -> String {
 
 pub fn format_exec_cmd(cmd: &str) -> String {
     format!("hl.dsp.exec_cmd({})", lua_string(cmd))
+}
+
+pub fn format_exec_cmd_on_workspace(cmd: &str, workspace_spec: &str, silent: bool) -> String {
+    let ws_rule = if silent {
+        format!("{workspace_spec} silent")
+    } else {
+        workspace_spec.to_string()
+    };
+    format!(
+        "hl.dsp.exec_cmd({}, {{ workspace = {} }})",
+        lua_string(cmd),
+        lua_string(&ws_rule)
+    )
+}
+
+pub fn format_move_window_to_workspace(addr: &str, workspace_spec: &str, follow: bool) -> String {
+    let window = format!("address:{addr}");
+    format!(
+        "hl.dsp.window.move({{ workspace = {}, follow = {}, window = {} }})",
+        lua_string(workspace_spec),
+        if follow { "true" } else { "false" },
+        lua_string(&window)
+    )
+}
+
+pub fn format_move_workspace_to_monitor(workspace_spec: &str, monitor: &str) -> String {
+    format!(
+        "hl.dsp.workspace.move({{ workspace = {}, monitor = {} }})",
+        lua_string(workspace_spec),
+        lua_string(monitor)
+    )
+}
+
+pub fn format_toggle_group() -> String {
+    "hl.dsp.group.toggle()".to_string()
+}
+
+pub fn format_move_window_into_group(dir: &str) -> String {
+    format!("hl.dsp.window.move({{ into_group = {} }})", lua_string(dir))
+}
+
+pub fn format_focus_monitor(monitor: &str) -> String {
+    format!("hl.dsp.focus({{ monitor = {} }})", lua_string(monitor))
 }
 
 pub fn format_focus_window(addr: &str) -> String {
@@ -184,6 +242,34 @@ pub fn eval_dispatch(expr: &str) -> Result<()> {
 
 pub fn exec_cmd(cmd: &str) -> Result<()> {
     eval_dispatch(&format_exec_cmd(cmd))
+}
+
+pub fn exec_cmd_on_workspace(cmd: &str, workspace_spec: &str, silent: bool) -> Result<()> {
+    eval_dispatch(&format_exec_cmd_on_workspace(cmd, workspace_spec, silent))
+}
+
+pub fn move_window_to_workspace(addr: &str, workspace_spec: &str, follow: bool) -> Result<()> {
+    eval_dispatch(&format_move_window_to_workspace(
+        addr,
+        workspace_spec,
+        follow,
+    ))
+}
+
+pub fn move_workspace_to_monitor(workspace_spec: &str, monitor: &str) -> Result<()> {
+    eval_dispatch(&format_move_workspace_to_monitor(workspace_spec, monitor))
+}
+
+pub fn toggle_group() -> Result<()> {
+    eval_dispatch(&format_toggle_group())
+}
+
+pub fn move_window_into_group(dir: &str) -> Result<()> {
+    eval_dispatch(&format_move_window_into_group(dir))
+}
+
+pub fn focus_monitor(monitor: &str) -> Result<()> {
+    eval_dispatch(&format_focus_monitor(monitor))
 }
 
 pub fn focus_window(addr: &str) -> Result<()> {
@@ -261,15 +347,21 @@ mod tests {
             "address": "0x55eefb6debb0",
             "mapped": true,
             "visible": true,
+            "at": [512, 1482],
+            "size": [1536, 986],
             "workspace": {
                 "address": "2",
                 "id": 2,
                 "type": "normal",
                 "name": "2"
             },
+            "floating": true,
+            "monitor": 1,
             "class": "kitty",
+            "initialClass": "kitty-init",
             "title": "Terminal",
             "pid": 4808,
+            "grouped": ["0x55eefb6debb0", "0x55eefb6deb00"],
             "tags": ["omarchy-titlebar*"],
             "stableId": "1800000a"
         }]"#;
@@ -278,6 +370,41 @@ mod tests {
         assert_eq!(list[0].address, "0x55eefb6debb0");
         assert_eq!(list[0].workspace.id, 2);
         assert_eq!(list[0].class, "kitty");
+        assert_eq!(list[0].initial_class, "kitty-init");
+        assert_eq!(list[0].at, [512, 1482]);
+        assert_eq!(list[0].size, [1536, 986]);
+        assert!(list[0].floating);
+        assert_eq!(list[0].monitor, 1);
+        assert_eq!(list[0].grouped, vec!["0x55eefb6debb0", "0x55eefb6deb00"]);
+    }
+
+    #[test]
+    fn parse_monitors_reads_description_and_fields() {
+        let payload = r#"[
+            {
+                "id": 0,
+                "name": "eDP-1",
+                "description": "EDO EDO14.55",
+                "focused": false,
+                "activeWorkspace": { "address": "3", "id": 3, "type": "normal", "name": "3" },
+                "specialWorkspace": { "address": "", "type": "", "name": "" }
+            },
+            {
+                "id": 1,
+                "name": "DP-1",
+                "description": "Dell Inc. DELL U2723QE",
+                "focused": true,
+                "activeWorkspace": { "address": "11", "id": 11, "type": "normal", "name": "11" },
+                "specialWorkspace": { "address": "", "type": "", "name": "" }
+            }
+        ]"#;
+        let list = parse_monitors(payload).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, "eDP-1");
+        assert_eq!(list[0].description, "EDO EDO14.55");
+        assert_eq!(list[1].name, "DP-1");
+        assert_eq!(list[1].description, "Dell Inc. DELL U2723QE");
+        assert!(list[1].focused);
     }
 
     #[test]
@@ -366,23 +493,76 @@ mod tests {
             format_layout_preselect(SplitDirection::Vertical),
             r#"hl.dsp.layout("preselect d")"#
         );
+        assert_eq!(
+            format_exec_cmd_on_workspace("kitty", "3", false),
+            r#"hl.dsp.exec_cmd("kitty", { workspace = "3" })"#
+        );
+        assert_eq!(
+            format_exec_cmd_on_workspace("kitty", "name:dev", true),
+            r#"hl.dsp.exec_cmd("kitty", { workspace = "name:dev silent" })"#
+        );
+        assert_eq!(
+            format_move_window_to_workspace("0x55eefb7eaa20", "4", true),
+            r#"hl.dsp.window.move({ workspace = "4", follow = true, window = "address:0x55eefb7eaa20" })"#
+        );
+        assert_eq!(
+            format_move_window_to_workspace("0x55eefb7eaa20", "name:ops", false),
+            r#"hl.dsp.window.move({ workspace = "name:ops", follow = false, window = "address:0x55eefb7eaa20" })"#
+        );
+        assert_eq!(
+            format_move_workspace_to_monitor("2", "DP-1"),
+            r#"hl.dsp.workspace.move({ workspace = "2", monitor = "DP-1" })"#
+        );
+        assert_eq!(format_toggle_group(), "hl.dsp.group.toggle()");
+        assert_eq!(
+            format_move_window_into_group("l"),
+            r#"hl.dsp.window.move({ into_group = "l" })"#
+        );
+        assert_eq!(
+            format_focus_monitor("eDP-1"),
+            r#"hl.dsp.focus({ monitor = "eDP-1" })"#
+        );
     }
 
     #[test]
     #[ignore = "requires a live Hyprland session (read-only smoke check)"]
     fn live_hyprctl_readers_parse_cleanly() {
         let client_list = clients().expect("live hyprctl clients -j should parse");
+        let monitor_list = monitors().expect("live hyprctl monitors -j should parse");
         let monitor = active_monitor().expect("live hyprctl monitors -j should parse");
         let active = active_client().expect("live hyprctl activewindow -j should parse");
 
         assert!(
+            !monitor_list.is_empty(),
+            "monitors list should not be empty"
+        );
+        assert!(
             !monitor.name.is_empty(),
             "active monitor name should not be empty"
         );
+        assert!(
+            monitor_list.iter().any(|m| !m.description.is_empty()),
+            "at least one monitor should report a description"
+        );
+        if let Some(first_client) = client_list.first() {
+            assert!(
+                first_client.size[0] >= 0 && first_client.size[1] >= 0,
+                "client geometry should parse cleanly"
+            );
+            let _ = (
+                &first_client.at,
+                first_client.floating,
+                &first_client.grouped,
+                &first_client.initial_class,
+                first_client.monitor,
+            );
+        }
         println!(
-            "live read-only check ok: clients={}, active_monitor={} (focused={}, active_ws={}:{}, special_ws={}:{}), active_client={}",
+            "live read-only check ok: clients={}, monitors={}, active_monitor={} (desc={:?}, focused={}, active_ws={}:{}, special_ws={}:{}), active_client={}",
             client_list.len(),
+            monitor_list.len(),
             monitor.name,
+            monitor.description,
             monitor.focused,
             monitor.active_workspace.id,
             monitor.active_workspace.name,
