@@ -51,6 +51,12 @@ pub struct CaptureOptions {
     pub verbose: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct CaptureResult {
+    pub workset: Workset,
+    pub notes: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedCommand {
     pub command: String,
@@ -172,14 +178,19 @@ impl DesktopIndex {
     }
 }
 
-pub fn run_capture(opts: &CaptureOptions, config_path: &Path) -> Result<()> {
+pub fn current_workspace_hint() -> Option<String> {
+    resolve_capture_target(None)
+        .ok()
+        .map(|(target, _)| target.hypr_rule_spec())
+}
+
+pub fn capture_workset(opts: &CaptureOptions) -> Result<CaptureResult> {
     if opts.id.trim().is_empty() {
         bail!("workset id must not be empty");
     }
 
     let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
     let monitors = hyprctl::monitors().context("failed to list Hyprland monitors")?;
-    let monitor_by_id: HashMap<i32, &Monitor> = monitors.iter().map(|m| (m.id, m)).collect();
 
     let ancestors = if opts.include_self {
         HashSet::new()
@@ -189,15 +200,55 @@ pub fn run_capture(opts: &CaptureOptions, config_path: &Path) -> Result<()> {
 
     let desktop = DesktopIndex::load();
 
+    capture_workset_from_snapshot(opts, &clients, &monitors, &ancestors, &desktop)
+}
+
+fn capture_workset_from_snapshot(
+    opts: &CaptureOptions,
+    clients: &[Client],
+    monitors: &[Monitor],
+    ancestors: &HashSet<i32>,
+    desktop: &DesktopIndex,
+) -> Result<CaptureResult> {
+    if opts.id.trim().is_empty() {
+        bail!("workset id must not be empty");
+    }
+
+    let monitor_by_id: HashMap<i32, &Monitor> = monitors.iter().map(|m| (m.id, m)).collect();
+    let mut notes = Vec::new();
+
     let workset = if opts.all_workspaces {
-        capture_all_workspaces(opts, &clients, &monitor_by_id, &ancestors, &desktop)?
+        capture_all_workspaces(
+            opts,
+            clients,
+            &monitor_by_id,
+            ancestors,
+            desktop,
+            &mut notes,
+        )?
     } else {
-        capture_single_workspace(opts, &clients, &monitor_by_id, &ancestors, &desktop)?
+        capture_single_workspace(
+            opts,
+            clients,
+            &monitor_by_id,
+            ancestors,
+            desktop,
+            &mut notes,
+        )?
     };
+
+    Ok(CaptureResult { workset, notes })
+}
+
+pub fn run_capture(opts: &CaptureOptions, config_path: &Path) -> Result<()> {
+    let result = capture_workset(opts)?;
+    for note in &result.notes {
+        eprintln!("{note}");
+    }
 
     if opts.dry_run {
         let preview = WorksetPreview {
-            workset: std::slice::from_ref(&workset),
+            workset: std::slice::from_ref(&result.workset),
         };
         let rendered =
             toml::to_string_pretty(&preview).context("failed to serialize captured workset")?;
@@ -205,7 +256,7 @@ pub fn run_capture(opts: &CaptureOptions, config_path: &Path) -> Result<()> {
         return Ok(());
     }
 
-    save_captured_workset(config_path, workset, opts)?;
+    save_captured_workset(config_path, result.workset, opts)?;
     Ok(())
 }
 
@@ -215,6 +266,7 @@ fn capture_single_workspace(
     monitor_by_id: &HashMap<i32, &Monitor>,
     ancestors: &HashSet<i32>,
     desktop: &DesktopIndex,
+    notes: &mut Vec<String>,
 ) -> Result<Workset> {
     let (ws_target, ws_ctx) = resolve_capture_target(opts.workspace.as_deref())?;
     let ws_rule = ws_target.hypr_rule_spec();
@@ -222,7 +274,7 @@ fn capture_single_workspace(
     let matching: Vec<Client> = clients
         .iter()
         .filter(|c| ws_ctx.matches(&c.workspace))
-        .filter(|c| filter_capturable_client(c, ancestors, opts.include_self))
+        .filter(|c| filter_capturable_client(c, ancestors, opts.include_self, notes))
         .cloned()
         .collect();
 
@@ -236,7 +288,7 @@ fn capture_single_workspace(
         .map(|m| m.name.clone());
 
     let tiles = collapse_grouped_clients(&matching, |client| {
-        resolve_client_command(client, desktop, opts.verbose)
+        resolve_client_command(client, desktop, opts.verbose, notes)
     });
 
     if tiles.is_empty() {
@@ -271,6 +323,7 @@ fn capture_all_workspaces(
     monitor_by_id: &HashMap<i32, &Monitor>,
     ancestors: &HashSet<i32>,
     desktop: &DesktopIndex,
+    notes: &mut Vec<String>,
 ) -> Result<Workset> {
     // Group normal workspaces by (workspace.id, workspace.name).
     let mut grouped: BTreeMap<(i32, String), Vec<Client>> = BTreeMap::new();
@@ -278,7 +331,7 @@ fn capture_all_workspaces(
         if !is_normal_workspace(&client.workspace) {
             continue;
         }
-        if !filter_capturable_client(client, ancestors, opts.include_self) {
+        if !filter_capturable_client(client, ancestors, opts.include_self, notes) {
             continue;
         }
         grouped
@@ -311,7 +364,7 @@ fn capture_all_workspaces(
     let mut entries = Vec::new();
     for (mon_id, ws_basic, ws_clients) in ordered_groups {
         let tiles = collapse_grouped_clients(&ws_clients, |client| {
-            resolve_client_command(client, desktop, opts.verbose)
+            resolve_client_command(client, desktop, opts.verbose, notes)
         });
         if tiles.is_empty() {
             continue;
@@ -440,7 +493,12 @@ fn is_normal_workspace(ws: &WorkspaceBasic) -> bool {
     true
 }
 
-fn filter_capturable_client(client: &Client, ancestors: &HashSet<i32>, include_self: bool) -> bool {
+fn filter_capturable_client(
+    client: &Client,
+    ancestors: &HashSet<i32>,
+    include_self: bool,
+    notes: &mut Vec<String>,
+) -> bool {
     if client.class.trim().is_empty() {
         return false;
     }
@@ -450,17 +508,17 @@ fn filter_capturable_client(client: &Client, ancestors: &HashSet<i32>, include_s
         } else {
             client.title.as_str()
         };
-        eprintln!(
+        notes.push(format!(
             "note: skipping floating window '{}' ({})",
             client.class, title
-        );
+        ));
         return false;
     }
     if !include_self && ancestors.contains(&client.pid) {
-        eprintln!(
+        notes.push(format!(
             "note: skipping self/parent window '{}' (pid {})",
             client.class, client.pid
-        );
+        ));
         return false;
     }
     true
@@ -706,6 +764,7 @@ fn resolve_client_command(
     client: &Client,
     desktop: &DesktopIndex,
     verbose: bool,
+    notes: &mut Vec<String>,
 ) -> Option<ResolvedCommand> {
     let cmdline = read_proc_cmdline(client.pid);
     let appimage = read_proc_environ_var(client.pid, "APPIMAGE");
@@ -731,10 +790,10 @@ fn resolve_client_command(
         proc_cwd,
     );
     if res.is_none() && verbose {
-        eprintln!(
+        notes.push(format!(
             "note: could not resolve launch command for '{}' (pid {})",
             client.class, client.pid
-        );
+        ));
     }
     res
 }
@@ -1501,5 +1560,100 @@ Exec=omarchy-launch-webapp "https://app.slack.com/client"
             join_shell_args(&args),
             "my-app --flag=1 'hello world' 'O'\"'\"'Reilly' ''"
         );
+    }
+
+    #[test]
+    fn capture_workset_collects_notes_quietly_without_printing() {
+        let mut desktop = DesktopIndex::default();
+        desktop.insert_desktop_entry(
+            "code",
+            "[Desktop Entry]\nExec=/usr/bin/code\nStartupWMClass=Code\n",
+        );
+
+        let ws3 = WorkspaceBasic {
+            id: 3,
+            name: "3".into(),
+        };
+        let clients = vec![
+            Client {
+                address: "0x1".into(),
+                workspace: ws3.clone(),
+                class: "Code".into(),
+                title: "VSCode".into(),
+                pid: 1001,
+                at: [0, 0],
+                size: [960, 1080],
+                monitor: 0,
+                ..Default::default()
+            },
+            Client {
+                address: "0x2".into(),
+                workspace: ws3.clone(),
+                class: "pavucontrol".into(),
+                title: "Volume Control".into(),
+                pid: 1002,
+                floating: true,
+                at: [100, 100],
+                size: [500, 400],
+                monitor: 0,
+                ..Default::default()
+            },
+            Client {
+                address: "0x3".into(),
+                workspace: ws3.clone(),
+                class: "foot".into(),
+                title: "hyprsets".into(),
+                pid: 1003,
+                at: [960, 0],
+                size: [960, 1080],
+                monitor: 0,
+                ..Default::default()
+            },
+            Client {
+                address: "0x4".into(),
+                workspace: ws3,
+                class: "unknown-app".into(),
+                title: "Unresolved".into(),
+                pid: 0,
+                at: [960, 0],
+                size: [960, 1080],
+                monitor: 0,
+                ..Default::default()
+            },
+        ];
+        let monitors = vec![Monitor {
+            id: 0,
+            name: "DP-1".into(),
+            ..Default::default()
+        }];
+        let mut ancestors = HashSet::new();
+        ancestors.insert(1003);
+
+        let opts = CaptureOptions {
+            id: "ws-snap".into(),
+            name: Some("Snapshot".into()),
+            desc: None,
+            workspace: Some("3".into()),
+            tab: None,
+            force: false,
+            all_workspaces: false,
+            include_self: false,
+            dry_run: false,
+            verbose: true,
+        };
+
+        let result =
+            capture_workset_from_snapshot(&opts, &clients, &monitors, &ancestors, &desktop)
+                .expect("snapshot capture should succeed");
+
+        assert_eq!(result.workset.id, "ws-snap");
+        assert_eq!(result.workset.name, "Snapshot");
+        assert_eq!(result.workset.workspace.as_deref(), Some("3"));
+        assert_eq!(result.workset.monitor.as_deref(), Some("DP-1"));
+        assert_eq!(result.workset.commands, vec!["/usr/bin/code"]);
+        assert_eq!(result.notes.len(), 3);
+        assert!(result.notes[0].contains("skipping floating window 'pavucontrol'"));
+        assert!(result.notes[1].contains("skipping self/parent window 'foot' (pid 1003)"));
+        assert!(result.notes[2].contains("could not resolve launch command for 'unknown-app'"));
     }
 }

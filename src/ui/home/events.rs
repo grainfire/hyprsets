@@ -4,8 +4,8 @@ use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 
 use super::{
-    DialogField, HomeApp, HomeExit, LastClick, Mode, TabFormField, TabHitKind, TabMenuItem,
-    ToolbarAction, UiMeta, cycle_new_dialog_tab,
+    CaptureField, DialogField, HomeApp, HomeExit, LastClick, Mode, TabFormField, TabHitKind,
+    TabMenuItem, ToolbarAction, UiMeta, cycle_dialog_tab,
 };
 
 impl HomeApp {
@@ -42,6 +42,7 @@ impl HomeApp {
                 _ => Ok(None),
             },
             Mode::NewDialog(_) => self.handle_key_new_dialog(key),
+            Mode::CaptureDialog(_) => self.handle_key_capture_dialog(key),
             Mode::TabNew(_) => self.handle_key_tab_new(key),
             Mode::TabRename(_) => self.handle_key_tab_rename(key),
             Mode::ConfirmTabDelete { tab_id, .. } => {
@@ -81,6 +82,10 @@ impl HomeApp {
             }
             KeyCode::Char('n') => {
                 self.start_new_dialog()?;
+                return Ok(None);
+            }
+            KeyCode::Char('s') => {
+                self.start_capture_dialog()?;
                 return Ok(None);
             }
             KeyCode::Char('c') => {
@@ -172,16 +177,96 @@ impl HomeApp {
                 DialogField::Tab => {
                     if matches!(ch, ' ' | 'l' | 'L' | 'h' | 'H') {
                         let delta = if matches!(ch, 'h' | 'H') { -1 } else { 1 };
-                        cycle_new_dialog_tab(form, &tabs_snapshot, delta);
+                        cycle_dialog_tab(&mut form.selected_tab, &tabs_snapshot, delta);
                     }
                 }
             },
             KeyCode::Left if form.focus == DialogField::Tab => {
-                cycle_new_dialog_tab(form, &tabs_snapshot, -1);
+                cycle_dialog_tab(&mut form.selected_tab, &tabs_snapshot, -1);
             }
             KeyCode::Right if form.focus == DialogField::Tab => {
-                cycle_new_dialog_tab(form, &tabs_snapshot, 1);
+                cycle_dialog_tab(&mut form.selected_tab, &tabs_snapshot, 1);
             }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    pub(super) fn handle_key_capture_dialog(&mut self, key: KeyEvent) -> Result<Option<HomeExit>> {
+        let tabs_snapshot = self.cfg.tabs.clone();
+        let Mode::CaptureDialog(ref mut form) = self.mode else {
+            return Ok(None);
+        };
+
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                self.hide_cursor()?;
+                self.message = Some("Capture cancelled".into());
+            }
+            KeyCode::Tab => {
+                form.focus = form.focus.next(form.all_workspaces);
+            }
+            KeyCode::BackTab => {
+                form.focus = form.focus.prev(form.all_workspaces);
+            }
+            KeyCode::Backspace => match form.focus {
+                CaptureField::Name => {
+                    form.name.pop();
+                }
+                CaptureField::Desc => {
+                    form.desc.pop();
+                }
+                CaptureField::Id => {
+                    form.id.pop();
+                }
+                CaptureField::Workspace => {
+                    form.workspace.pop();
+                }
+                CaptureField::AllWorkspaces | CaptureField::Tab => {}
+            },
+            KeyCode::Enter => {
+                let form_clone = form.clone();
+                if self.capture_from_dialog(&form_clone)? {
+                    self.mode = Mode::Normal;
+                    self.hide_cursor()?;
+                }
+            }
+            KeyCode::Char(ch) => match form.focus {
+                CaptureField::Name => form.name.push(ch),
+                CaptureField::Desc => form.desc.push(ch),
+                CaptureField::Id => form.id.push(ch),
+                CaptureField::Workspace => form.workspace.push(ch),
+                CaptureField::AllWorkspaces => {
+                    if ch == ' ' {
+                        form.all_workspaces = !form.all_workspaces;
+                    }
+                }
+                CaptureField::Tab => {
+                    if matches!(ch, ' ' | 'l' | 'L' | 'h' | 'H') {
+                        let delta = if matches!(ch, 'h' | 'H') { -1 } else { 1 };
+                        cycle_dialog_tab(&mut form.selected_tab, &tabs_snapshot, delta);
+                    }
+                }
+            },
+            KeyCode::Left => match form.focus {
+                CaptureField::Tab => {
+                    cycle_dialog_tab(&mut form.selected_tab, &tabs_snapshot, -1);
+                }
+                CaptureField::AllWorkspaces => {
+                    form.all_workspaces = !form.all_workspaces;
+                }
+                _ => {}
+            },
+            KeyCode::Right => match form.focus {
+                CaptureField::Tab => {
+                    cycle_dialog_tab(&mut form.selected_tab, &tabs_snapshot, 1);
+                }
+                CaptureField::AllWorkspaces => {
+                    form.all_workspaces = !form.all_workspaces;
+                }
+                _ => {}
+            },
             _ => {}
         }
         Ok(None)
@@ -447,6 +532,9 @@ impl HomeApp {
             ToolbarAction::New => {
                 self.start_new_dialog()?;
             }
+            ToolbarAction::Capture => {
+                self.start_capture_dialog()?;
+            }
             ToolbarAction::Clone => {
                 self.clone_selected()?;
             }
@@ -467,5 +555,236 @@ impl HomeApp {
         }
         self.ensure_offset(visible_rows);
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::widgets::TableState;
+
+    use super::*;
+    use crate::{
+        config::{AppConfig, TabConfig, Workset},
+        state::AppState,
+        ui::home::{CaptureDialogState, actions_worksets::apply_capture_name_fallback},
+    };
+
+    fn sample_workset(id: &str) -> Workset {
+        Workset {
+            id: id.to_string(),
+            name: format!("Workset {id}"),
+            desc: String::new(),
+            workspace: Some("3".into()),
+            monitor: None,
+            commands: vec![],
+            cwd: None,
+            env: Default::default(),
+            layout: None,
+            workspaces: Vec::new(),
+            reuse: false,
+            silent: false,
+        }
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn test_app_with_capture_dialog(
+        worksets: Vec<Workset>,
+        tabs: Vec<TabConfig>,
+        dialog: CaptureDialogState,
+    ) -> HomeApp {
+        let cfg = AppConfig {
+            version: 2,
+            default_tab: None,
+            show_all_tab: None,
+            all_tab_position: None,
+            tabs,
+            worksets,
+        };
+        HomeApp {
+            cfg,
+            config_path: PathBuf::new(),
+            state_path: PathBuf::new(),
+            state: AppState::default(),
+            table_state: TableState::default(),
+            scroll: 0,
+            mode: Mode::CaptureDialog(dialog),
+            message: None,
+            last_click: None,
+            hover_toolbar: None,
+            hover_tab: None,
+            numeric_input: None,
+            tabs: Vec::new(),
+            active_tab_idx: 0,
+            tab_selected_ids: Default::default(),
+            workset_tab_labels: Default::default(),
+        }
+    }
+
+    fn default_capture_dialog() -> CaptureDialogState {
+        CaptureDialogState {
+            id: "ws-new".into(),
+            name: String::new(),
+            desc: String::new(),
+            workspace: String::new(),
+            all_workspaces: false,
+            selected_tab: None,
+            current_ws_hint: Some("3".into()),
+            focus: CaptureField::Name,
+        }
+    }
+
+    #[test]
+    fn capture_dialog_tab_and_backtab_cycle_and_skip_workspace_when_all_enabled() {
+        let mut app = test_app_with_capture_dialog(vec![], vec![], default_capture_dialog());
+
+        let expected_forward = [
+            CaptureField::Desc,
+            CaptureField::Id,
+            CaptureField::Workspace,
+            CaptureField::AllWorkspaces,
+            CaptureField::Tab,
+            CaptureField::Name,
+        ];
+        for expected in expected_forward {
+            app.handle_key_capture_dialog(key(KeyCode::Tab)).unwrap();
+            let Mode::CaptureDialog(ref form) = app.mode else {
+                panic!("expected CaptureDialog");
+            };
+            assert_eq!(form.focus, expected);
+        }
+
+        // Move to AllWorkspaces and toggle on with Space
+        for _ in 0..4 {
+            app.handle_key_capture_dialog(key(KeyCode::Tab)).unwrap();
+        }
+        app.handle_key_capture_dialog(key(KeyCode::Char(' ')))
+            .unwrap();
+        {
+            let Mode::CaptureDialog(ref form) = app.mode else {
+                panic!("expected CaptureDialog");
+            };
+            assert!(form.all_workspaces);
+            assert_eq!(form.focus, CaptureField::AllWorkspaces);
+        }
+
+        // BackTab from AllWorkspaces should skip Workspace and land on Id
+        app.handle_key_capture_dialog(key(KeyCode::BackTab))
+            .unwrap();
+        {
+            let Mode::CaptureDialog(ref form) = app.mode else {
+                panic!("expected CaptureDialog");
+            };
+            assert_eq!(form.focus, CaptureField::Id);
+        }
+
+        // Tab from Id should skip Workspace and land on AllWorkspaces
+        app.handle_key_capture_dialog(key(KeyCode::Tab)).unwrap();
+        {
+            let Mode::CaptureDialog(ref form) = app.mode else {
+                panic!("expected CaptureDialog");
+            };
+            assert_eq!(form.focus, CaptureField::AllWorkspaces);
+        }
+    }
+
+    #[test]
+    fn capture_dialog_cycles_tabs_with_left_right_and_space() {
+        let tabs = vec![
+            TabConfig {
+                id: "dev".into(),
+                label: "Dev".into(),
+                worksets: vec![],
+                include_unassigned: false,
+            },
+            TabConfig {
+                id: "comms".into(),
+                label: "Comms".into(),
+                worksets: vec![],
+                include_unassigned: false,
+            },
+        ];
+        let mut dialog = default_capture_dialog();
+        dialog.focus = CaptureField::Tab;
+        let mut app = test_app_with_capture_dialog(vec![], tabs, dialog);
+
+        app.handle_key_capture_dialog(key(KeyCode::Right)).unwrap();
+        let Mode::CaptureDialog(ref form) = app.mode else {
+            panic!("expected CaptureDialog");
+        };
+        assert_eq!(form.selected_tab.as_deref(), Some("dev"));
+
+        app.handle_key_capture_dialog(key(KeyCode::Char(' ')))
+            .unwrap();
+        let Mode::CaptureDialog(ref form) = app.mode else {
+            panic!("expected CaptureDialog");
+        };
+        assert_eq!(form.selected_tab.as_deref(), Some("comms"));
+
+        app.handle_key_capture_dialog(key(KeyCode::Left)).unwrap();
+        let Mode::CaptureDialog(ref form) = app.mode else {
+            panic!("expected CaptureDialog");
+        };
+        assert_eq!(form.selected_tab.as_deref(), Some("dev"));
+
+        app.handle_key_capture_dialog(key(KeyCode::Left)).unwrap();
+        let Mode::CaptureDialog(ref form) = app.mode else {
+            panic!("expected CaptureDialog");
+        };
+        assert_eq!(form.selected_tab, None);
+    }
+
+    #[test]
+    fn capture_dialog_esc_cancels_cleanly() {
+        let mut app = test_app_with_capture_dialog(vec![], vec![], default_capture_dialog());
+        app.handle_key_capture_dialog(key(KeyCode::Esc)).unwrap();
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.message.as_deref(), Some("Capture cancelled"));
+    }
+
+    #[test]
+    fn capture_dialog_rejects_duplicate_and_empty_ids() {
+        let mut dup_dialog = default_capture_dialog();
+        dup_dialog.id = "existing-id".into();
+        let mut app =
+            test_app_with_capture_dialog(vec![sample_workset("existing-id")], vec![], dup_dialog);
+        app.handle_key_capture_dialog(key(KeyCode::Enter)).unwrap();
+        assert!(matches!(app.mode, Mode::CaptureDialog(_)));
+        assert_eq!(app.message.as_deref(), Some("ID already exists"));
+
+        let mut empty_dialog = default_capture_dialog();
+        empty_dialog.id = "   ".into();
+        let mut app = test_app_with_capture_dialog(vec![], vec![], empty_dialog);
+        app.handle_key_capture_dialog(key(KeyCode::Enter)).unwrap();
+        assert!(matches!(app.mode, Mode::CaptureDialog(_)));
+        assert_eq!(app.message.as_deref(), Some("Please enter an id"));
+    }
+
+    #[test]
+    fn capture_name_fallback_handles_blank_and_explicit_names() {
+        let mut ws = sample_workset("ws-1");
+        ws.workspace = Some("name:dev".into());
+        apply_capture_name_fallback(&mut ws, "", false);
+        assert_eq!(ws.name, "Workspace name:dev");
+
+        let mut ws_no_target = sample_workset("ws-2");
+        ws_no_target.workspace = None;
+        apply_capture_name_fallback(&mut ws_no_target, "   ", false);
+        assert_eq!(ws_no_target.name, "ws-2");
+
+        let mut ws_all = sample_workset("ws-all");
+        ws_all.workspace = None;
+        apply_capture_name_fallback(&mut ws_all, "", true);
+        assert_eq!(ws_all.name, "All Workspaces");
+
+        let mut ws_named = sample_workset("ws-3");
+        ws_named.name = "My Custom Name".into();
+        apply_capture_name_fallback(&mut ws_named, "My Custom Name", false);
+        assert_eq!(ws_named.name, "My Custom Name");
     }
 }

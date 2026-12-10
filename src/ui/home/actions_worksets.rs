@@ -3,7 +3,11 @@ use std::collections::HashMap;
 use anyhow::Result;
 use rand::{Rng, distributions::Alphanumeric};
 
-use crate::{config::Workset, run::workspace_cleanup_status};
+use crate::{
+    capture::{CaptureOptions, capture_workset},
+    config::Workset,
+    run::workspace_cleanup_status,
+};
 
 use super::HomeApp;
 
@@ -178,6 +182,81 @@ impl HomeApp {
         Ok(true)
     }
 
+    pub(super) fn capture_from_dialog(&mut self, form: &super::CaptureDialogState) -> Result<bool> {
+        let id = form.id.trim();
+        if id.is_empty() {
+            self.message = Some("Please enter an id".into());
+            return Ok(false);
+        }
+        if self.cfg.worksets.iter().any(|existing| existing.id == id) {
+            self.message = Some("ID already exists".into());
+            return Ok(false);
+        }
+
+        let name_trimmed = form.name.trim();
+        let desc_trimmed = form.desc.trim();
+        let ws_trimmed = form.workspace.trim();
+
+        let opts = CaptureOptions {
+            id: id.to_string(),
+            name: if name_trimmed.is_empty() {
+                None
+            } else {
+                Some(name_trimmed.to_string())
+            },
+            desc: if desc_trimmed.is_empty() {
+                None
+            } else {
+                Some(desc_trimmed.to_string())
+            },
+            workspace: if !form.all_workspaces && !ws_trimmed.is_empty() {
+                Some(ws_trimmed.to_string())
+            } else {
+                None
+            },
+            tab: form.selected_tab.clone(),
+            force: false,
+            all_workspaces: form.all_workspaces,
+            include_self: false,
+            dry_run: false,
+            verbose: false,
+        };
+
+        let mut res = match capture_workset(&opts) {
+            Ok(res) => res,
+            Err(err) => {
+                self.message = Some(format!("Capture failed: {err}"));
+                return Ok(false);
+            }
+        };
+
+        apply_capture_name_fallback(&mut res.workset, name_trimmed, form.all_workspaces);
+
+        let summary = if res.workset.workspaces.is_empty() {
+            format!("{} slot(s)", res.workset.commands.len())
+        } else {
+            format!("{} workspace(s)", res.workset.workspaces.len())
+        };
+        let captured_id = res.workset.id.clone();
+        let captured_name = res.workset.name.clone();
+
+        self.cfg.worksets.push(res.workset);
+        self.assign_workset_to_tab(&captured_id, form.selected_tab.as_deref());
+        self.save()?;
+        let tab_id = self.current_tab_id().map(str::to_string);
+        self.apply_tabs(tab_id, Some(captured_id));
+
+        self.message = if res.notes.is_empty() {
+            Some(format!("Captured: {captured_name} ({summary})"))
+        } else {
+            Some(format!(
+                "Captured: {captured_name} ({summary}, {} skipped)",
+                res.notes.len()
+            ))
+        };
+        Ok(true)
+    }
+
     pub(super) fn generate_id(&self) -> String {
         let mut rng = rand::thread_rng();
         loop {
@@ -206,5 +285,23 @@ impl HomeApp {
 
     pub(super) fn current_id(&self) -> Option<String> {
         self.current_workset().map(|ws| ws.id)
+    }
+}
+
+pub(super) fn apply_capture_name_fallback(
+    workset: &mut Workset,
+    raw_name: &str,
+    all_workspaces: bool,
+) {
+    if raw_name.trim().is_empty() {
+        workset.name = if all_workspaces {
+            "All Workspaces".to_string()
+        } else {
+            workset
+                .workspace
+                .as_deref()
+                .map(|ws| format!("Workspace {ws}"))
+                .unwrap_or_else(|| workset.id.clone())
+        };
     }
 }

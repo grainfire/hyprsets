@@ -117,7 +117,7 @@ This will start HyprSets as part of your session startup and place each workset 
 
 ### TUI shortcuts
 Home:
-- `Enter` run, `e` edit, `n` new, `c` duplicate, `d` delete (with confirm), `Shift+J/K` reorder, `a` assign tab, `t` tab menu, `q`/`Esc` quit.
+- `Enter` run, `e` edit, `n` new, `s` capture (open capture dialog to snapshot a live workspace), `c` duplicate, `d` delete (with confirm), `Shift+J/K` reorder, `a` assign tab, `t` tab menu, `q`/`Esc` quit.
 - Arrow keys or `j`/`k` to move; mouse click/scroll supported; toolbar buttons are clickable.
 
 Editor:

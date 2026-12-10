@@ -26,6 +26,27 @@ impl HomeApp {
         }
     }
 
+    pub(super) fn start_capture_dialog(&mut self) -> Result<()> {
+        execute!(io::stdout(), Show)?;
+        self.message = None;
+        let state = self.capture_dialog_state();
+        self.mode = super::Mode::CaptureDialog(state);
+        Ok(())
+    }
+
+    pub(super) fn capture_dialog_state(&self) -> super::CaptureDialogState {
+        super::CaptureDialogState {
+            id: self.generate_id(),
+            name: String::new(),
+            desc: String::new(),
+            workspace: String::new(),
+            all_workspaces: false,
+            selected_tab: self.default_new_tab(),
+            current_ws_hint: crate::capture::current_workspace_hint(),
+            focus: super::CaptureField::Name,
+        }
+    }
+
     pub(super) fn default_new_tab(&self) -> Option<String> {
         self.current_tab_id()
             .filter(|id| *id != ALL_TAB_ID)

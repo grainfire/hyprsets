@@ -106,6 +106,7 @@ enum Mode {
     ConfirmDelete { idx: usize },
     ConfirmRun(ConfirmRunState),
     NewDialog(NewDialogState),
+    CaptureDialog(CaptureDialogState),
     TabNew(TabForm),
     TabRename(TabRenameState),
     ConfirmTabDelete { tab_id: String, tab_label: String },
@@ -122,12 +123,70 @@ struct NewDialogState {
     focus: DialogField,
 }
 
+#[derive(Debug, Clone)]
+struct CaptureDialogState {
+    id: String,
+    name: String,
+    desc: String,
+    workspace: String,
+    all_workspaces: bool,
+    selected_tab: Option<String>,
+    current_ws_hint: Option<String>,
+    focus: CaptureField,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DialogField {
     Name,
     Desc,
     Id,
     Tab,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureField {
+    Name,
+    Desc,
+    Id,
+    Workspace,
+    AllWorkspaces,
+    Tab,
+}
+
+impl CaptureField {
+    fn next(self, all_workspaces: bool) -> Self {
+        match self {
+            Self::Name => Self::Desc,
+            Self::Desc => Self::Id,
+            Self::Id => {
+                if all_workspaces {
+                    Self::AllWorkspaces
+                } else {
+                    Self::Workspace
+                }
+            }
+            Self::Workspace => Self::AllWorkspaces,
+            Self::AllWorkspaces => Self::Tab,
+            Self::Tab => Self::Name,
+        }
+    }
+
+    fn prev(self, all_workspaces: bool) -> Self {
+        match self {
+            Self::Name => Self::Tab,
+            Self::Desc => Self::Name,
+            Self::Id => Self::Desc,
+            Self::Workspace => Self::Id,
+            Self::AllWorkspaces => {
+                if all_workspaces {
+                    Self::Id
+                } else {
+                    Self::Workspace
+                }
+            }
+            Self::Tab => Self::AllWorkspaces,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +215,7 @@ enum ToolbarAction {
     Run,
     Edit,
     New,
+    Capture,
     Clone,
     Delete,
     MoveUp,
@@ -303,18 +363,17 @@ impl Default for NewDialogState {
     }
 }
 
-fn cycle_new_dialog_tab(
-    form: &mut NewDialogState,
+fn cycle_dialog_tab(
+    selected_tab: &mut Option<String>,
     tabs: &[crate::config::TabConfig],
     delta: isize,
 ) {
     if tabs.is_empty() {
-        form.selected_tab = None;
+        *selected_tab = None;
         return;
     }
     let options_len = tabs.len() + 1; // +1 for unassigned
-    let current_idx = form
-        .selected_tab
+    let current_idx = selected_tab
         .as_ref()
         .and_then(|id| tabs.iter().position(|t| t.id == *id))
         .map(|idx| idx + 1)
@@ -324,7 +383,7 @@ fn cycle_new_dialog_tab(
         next += options_len as isize;
     }
     let next = next as usize;
-    form.selected_tab = if next == 0 {
+    *selected_tab = if next == 0 {
         None
     } else {
         tabs.get(next - 1).map(|t| t.id.clone())

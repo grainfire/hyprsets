@@ -8,9 +8,9 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    ButtonHit, ConfirmRunState, DialogField, HomeApp, Mode, NewDialogState, TabAssignState,
-    TabForm, TabFormField, TabHit, TabHitKind, TabMenuItem, TabMenuState, TabRenameState,
-    ToolbarAction, UiMeta,
+    ButtonHit, CaptureDialogState, CaptureField, ConfirmRunState, DialogField, HomeApp, Mode,
+    NewDialogState, TabAssignState, TabForm, TabFormField, TabHit, TabHitKind, TabMenuItem,
+    TabMenuState, TabRenameState, ToolbarAction, UiMeta,
 };
 
 impl HomeApp {
@@ -53,6 +53,9 @@ impl HomeApp {
             }
             Mode::NewDialog(form) => {
                 self.render_new_modal(f, area, form);
+            }
+            Mode::CaptureDialog(form) => {
+                self.render_capture_modal(f, area, form);
             }
             Mode::TabNew(form) => {
                 self.render_tab_new_modal(f, area, form);
@@ -293,6 +296,7 @@ impl HomeApp {
             (ToolbarAction::Run, "[↵ Run]"),
             (ToolbarAction::Edit, "[e Edit]"),
             (ToolbarAction::New, "[n New]"),
+            (ToolbarAction::Capture, "[s Capture]"),
             (ToolbarAction::Clone, "[c Copy]"),
             (ToolbarAction::MoveUp, "[Shift+K MoveUp]"),
             (ToolbarAction::MoveDown, "[Shift+J MoveDown]"),
@@ -469,6 +473,141 @@ impl HomeApp {
             }
         };
         f.set_cursor(cursor_x, cursor_y);
+    }
+
+    fn render_capture_modal(&self, f: &mut Frame, area: Rect, form: &CaptureDialogState) {
+        let block = Block::default()
+            .title("Capture Workspace")
+            .borders(Borders::ALL)
+            .style(Style::default().bg(Color::Reset).fg(Color::Reset));
+        let popup_area = centered_rect(76, 56, area);
+        let inner = block.inner(popup_area);
+
+        let focused_style = Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD);
+
+        let field_style = |field: CaptureField| {
+            if form.focus == field {
+                focused_style
+            } else {
+                Style::default()
+            }
+        };
+
+        let mut name_spans = vec![Span::styled(
+            format!("Name: {}", form.name),
+            field_style(CaptureField::Name),
+        )];
+        if form.name.is_empty() {
+            name_spans.push(Span::raw("  (optional; blank uses workspace name)"));
+        }
+
+        let mut desc_spans = vec![Span::styled(
+            format!("Desc: {}", form.desc),
+            field_style(CaptureField::Desc),
+        )];
+        if form.desc.is_empty() {
+            desc_spans.push(Span::raw("  (optional)"));
+        }
+
+        let id_line = Line::from(Span::styled(
+            format!("ID: {}", form.id),
+            field_style(CaptureField::Id),
+        ));
+
+        let mut ws_spans = vec![Span::styled(
+            format!("Workspace: {}", form.workspace),
+            field_style(CaptureField::Workspace),
+        )];
+        if form.all_workspaces {
+            ws_spans.push(Span::raw("  (ignored: All workspaces)"));
+        } else if form.workspace.is_empty() {
+            if let Some(hint) = &form.current_ws_hint {
+                ws_spans.push(Span::raw(format!("  (blank = current: ws {hint})")));
+            } else {
+                ws_spans.push(Span::raw("  (blank = current)"));
+            }
+        }
+
+        let all_ws_box = if form.all_workspaces { "[x]" } else { "[ ]" };
+        let all_ws_line = Line::from(vec![
+            Span::styled(
+                format!("All workspaces: {all_ws_box}"),
+                field_style(CaptureField::AllWorkspaces),
+            ),
+            Span::raw("  (Space to toggle)"),
+        ]);
+
+        let tab_value = if self.cfg.tabs.is_empty() {
+            "(no tabs)".to_string()
+        } else {
+            form.selected_tab
+                .as_ref()
+                .and_then(|id| {
+                    self.cfg
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == *id)
+                        .map(|t| t.label.clone())
+                })
+                .unwrap_or_else(|| "<none>".to_string())
+        };
+        let tab_line = Line::from(Span::styled(
+            format!("Tab: {tab_value}"),
+            field_style(CaptureField::Tab),
+        ));
+
+        let help =
+            Line::from("Enter: Capture  Tab/Shift+Tab: Switch  Space: Toggle/Tab  Esc: Cancel");
+
+        let mut lines = vec![
+            Line::from(name_spans),
+            Line::from(desc_spans),
+            id_line,
+            Line::from(ws_spans),
+            all_ws_line,
+            tab_line,
+            Line::from(""),
+        ];
+        if let Some(msg) = self.message.as_deref().filter(|m| !m.is_empty()) {
+            lines.push(Line::from(Span::styled(
+                msg.to_string(),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )));
+        }
+        lines.push(help);
+
+        f.render_widget(Clear, popup_area);
+        f.render_widget(block, popup_area);
+        f.render_widget(Paragraph::new(Text::from(lines)), inner);
+
+        let cursor_pos = match form.focus {
+            CaptureField::Name => {
+                let prefix_w = UnicodeWidthStr::width("Name: ") as u16;
+                let text_w = UnicodeWidthStr::width(form.name.as_str()) as u16;
+                Some((inner.x + prefix_w + text_w, inner.y))
+            }
+            CaptureField::Desc => {
+                let prefix_w = UnicodeWidthStr::width("Desc: ") as u16;
+                let text_w = UnicodeWidthStr::width(form.desc.as_str()) as u16;
+                Some((inner.x + prefix_w + text_w, inner.y + 1))
+            }
+            CaptureField::Id => {
+                let prefix_w = UnicodeWidthStr::width("ID: ") as u16;
+                let text_w = UnicodeWidthStr::width(form.id.as_str()) as u16;
+                Some((inner.x + prefix_w + text_w, inner.y + 2))
+            }
+            CaptureField::Workspace => {
+                let prefix_w = UnicodeWidthStr::width("Workspace: ") as u16;
+                let text_w = UnicodeWidthStr::width(form.workspace.as_str()) as u16;
+                Some((inner.x + prefix_w + text_w, inner.y + 3))
+            }
+            CaptureField::AllWorkspaces | CaptureField::Tab => None,
+        };
+        if let Some((cursor_x, cursor_y)) = cursor_pos {
+            f.set_cursor(cursor_x, cursor_y);
+        }
     }
 
     fn render_run_modal(&self, f: &mut Frame, area: Rect, state: &ConfirmRunState) {
