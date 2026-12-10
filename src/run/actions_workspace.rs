@@ -98,7 +98,7 @@ pub(crate) enum WorkspaceTargetKind {
 }
 
 impl WorkspaceContext {
-    fn from_basic(workspace: WorkspaceBasic) -> Self {
+    pub(crate) fn from_basic(workspace: WorkspaceBasic) -> Self {
         let is_special = workspace.id <= 0 || workspace.name.starts_with("special");
         Self {
             workspace,
@@ -157,7 +157,7 @@ impl WorkspaceTarget {
         }
     }
 
-    fn from_context(ctx: &WorkspaceContext) -> Self {
+    pub(crate) fn from_context(ctx: &WorkspaceContext) -> Self {
         if ctx.is_special {
             let name = ctx
                 .workspace
@@ -543,6 +543,11 @@ pub fn run_workset(ws: &Workset, opts: RunOptions) -> Result<()> {
                     &mut global_claimed,
                 )
                 .with_context(|| format!("failed to run commands (id: {})", entry.id))?;
+                if effective_opts.silent
+                    && let Some(mon_spec) = entry.monitor.as_deref()
+                {
+                    apply_monitor_target(mon_spec, &workspace_target, effective_opts.verbose);
+                }
             }
         }
         Ok(())
@@ -757,7 +762,7 @@ fn wait_for_clients_at_most(workspace: &WorkspaceContext, max: usize, verbose: b
 }
 
 /// Collect ancestor PIDs (including self) so we don't close our own window while cleaning.
-fn collect_ancestor_pids() -> Result<HashSet<i32>> {
+pub(crate) fn collect_ancestor_pids() -> Result<HashSet<i32>> {
     let mut pids = HashSet::new();
     let mut current = std::process::id() as i32;
     let mut hops = 0;

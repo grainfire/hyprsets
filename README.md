@@ -68,7 +68,13 @@ Config path: `~/.config/hyprsets/hyprsets.toml` by default. Use `--config <path>
 
 Commands:
 - `hyprsets` — open the TUI home screen.
-- `hyprsets run <id> [--clean | --keep]` — run a workset directly (no UI). Pass `--clean` to close existing windows without prompting or `--keep` to leave them open; when stdin is non-interactive, existing windows are kept by default.
+- `hyprsets run <id> [--clean | --keep] [--reuse] [--silent]` — run a workset directly (no UI).
+  - `--clean` closes existing windows without prompting; `--keep` leaves them open (default when stdin is non-interactive).
+  - `--reuse` reuses matching already-open windows instead of launching duplicates.
+  - `--silent` launches without switching focus away from the current workspace.
+- `hyprsets capture <id> [--workspace <ws>] [--all-workspaces] [--tab <id>] [--force] [--dry-run]` — capture a live Hyprland workspace (or every non-empty normal workspace with `--all-workspaces`) as a workset, inferring tiled split geometry, grouped tabs, and Omarchy-aware launch commands.
+  - Use `--name <NAME>` and `--desc <DESC>` to customize metadata, `--include-self` to include the terminal running `hyprsets`, `--force` to overwrite an existing ID, and `--dry-run` to print generated TOML to stdout without modifying the config file.
+- `hyprsets list [--json]` — list configured worksets with target workspaces, monitors, slot counts, flags, and tabs (`--json` outputs a machine-readable JSON array).
 - `hyprsets edit <id>` — open the layout editor for a workset.
 - `hyprsets version` — print the HyprSets version.
 - `-v` — print verbose launch logs (hyprctl operations, waits).
@@ -168,11 +174,53 @@ command = 'omarchy-launch-browser --new-window "https://example.com"'
 
 Notes:
 - `workspace` accepts a workspace name or numeric id. Use `special` or `special:<name>` to target scratchpad workspaces. Leaving it empty (or omitting it) keeps the "use current workspace" behavior.
-- `cwd` and `env` can be set per workset or per slot; slot values override workset defaults.
+- `monitor` (optional on a workset or per `[[workset.workspaces]]` entry) moves the target workspace to a matching Hyprland monitor by name (e.g. `DP-1`, `eDP-1`) or description substring.
+- `reuse = true` and `silent = true` can be set persistently on a workset (or enabled per run with `--reuse` and `--silent`).
+- `match_class` (optional on a layout slot) overrides window class matching for `--reuse`; `group = [...]` launches additional commands as Hyprland tabbed windows inside the same slot.
+- `[[workset.workspaces]]` lets a single workset span multiple workspaces (and monitors), each with its own `workspace`, optional `monitor`, `commands`, `cwd`, `env`, and `layout`.
+- `cwd` and `env` can be set per workset, per workspace entry, or per slot; more specific values override defaults.
 - `ratio` is converted to Hyprland's `splitratio exact` and kept within a safe range.
 - Each layout slot can override the default 1s pause before the next slot with `wait_after_ms = <milliseconds>`; omit it to keep the default. Use this for slow-to-launch apps so the next slot waits for the window to appear. You can set this from the layout editor's slot dialog (Enter/`c` on a slot).
-- Slot `command` strings are executed via `hyprctl dispatch exec`, so shell features should be quoted accordingly.
+- Slot `command` strings are executed via `hyprctl`, so shell features should be quoted accordingly.
 - Each workset must have a unique `id`; `name` and `desc` are shown in the UI.
+
+Example multi-workspace workset with `monitor`, `group`, `match_class`, `reuse`, and `silent`:
+```toml
+[[workset]]
+id = "studio"
+name = "Studio"
+desc = "Multi-workspace coding & comms setup"
+monitor = "DP-1"
+reuse = true
+silent = true
+
+[[workset.workspaces]]
+workspace = "1"
+monitor = "DP-1"
+
+[workset.workspaces.layout]
+type = "split"
+direction = "horizontal"
+ratio = 1.5
+
+[workset.workspaces.layout.left]
+type = "leaf"
+slot_id = 1
+command = "code"
+match_class = "Code"
+group = ["xdg-terminal-exec"]
+
+[workset.workspaces.layout.right]
+type = "leaf"
+slot_id = 2
+command = "omarchy-launch-browser"
+match_class = "chromium"
+
+[[workset.workspaces]]
+workspace = "2"
+monitor = "eDP-1"
+commands = ["omarchy-launch-webapp 'https://app.slack.com/client'"]
+```
 
 ## Development
 - Run `cargo fmt && cargo clippy -- -D warnings && cargo test` before pushing.
