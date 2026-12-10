@@ -3,8 +3,9 @@ mod actions_workspace;
 mod lock;
 mod util;
 
-pub use actions_workspace::{run_workset, workspace_cleanup_status};
+pub use actions_workspace::{CleanPolicy, run_workset, workspace_cleanup_status};
 
+pub(crate) use actions_workspace::{WorkspaceTarget, WorkspaceTargetKind};
 pub(crate) use lock::acquire_launch_lock;
 pub(crate) use util::build_exec_command;
 

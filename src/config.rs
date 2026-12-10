@@ -4,6 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,7 +111,7 @@ impl AppConfig {
     pub fn save(&self, path: &Path) -> Result<()> {
         self.ensure_parent(path)?;
         let serialized = toml::to_string_pretty(self).context("failed to serialize config")?;
-        fs::write(path, serialized)
+        write_atomic(path, &serialized)
             .with_context(|| format!("failed to write config file: {}", path.display()))
     }
 
@@ -218,4 +219,60 @@ pub fn default_config_path() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
     home.join(".config").join("hyprsets").join("hyprsets.toml")
+}
+
+pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("hyprsets");
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    fs::write(&tmp_path, contents)
+        .with_context(|| format!("failed to write temp file: {}", tmp_path.display()))?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to rename temp file {} to {}",
+                tmp_path.display(),
+                path.display()
+            )
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_config_save_is_atomic_and_cleans_up_temp_files() {
+        let dir = std::env::temp_dir().join(format!("hyprsets-config-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("hyprsets.toml");
+
+        let cfg = AppConfig::default_template();
+        cfg.save(&path).expect("initial save should succeed");
+        let loaded = AppConfig::load_or_init(&path).expect("reload should succeed");
+        assert_eq!(loaded.worksets.len(), 1);
+        assert_eq!(loaded.worksets[0].id, "sample");
+
+        let mut updated = loaded;
+        updated.worksets[0].name = "Updated Name".into();
+        updated.save(&path).expect("overwrite save should succeed");
+        let reloaded = AppConfig::load_or_init(&path).expect("second reload should succeed");
+        assert_eq!(reloaded.worksets[0].name, "Updated Name");
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["hyprsets.toml"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -1,24 +1,29 @@
 use std::{
     collections::HashSet,
     fs,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     thread,
     time::Instant,
 };
 
 use anyhow::{Context, Result, bail};
-use hyprland::{
-    data::{Client, Clients, Monitor, WorkspaceBasic},
-    dispatch::{Dispatch, DispatchType, WindowIdentifier, WorkspaceIdentifierWithSpecial},
-    shared::{Address, HyprData, HyprDataActive, HyprDataActiveOptional},
-};
 
-use crate::config::Workset;
+use crate::{
+    config::Workset,
+    hyprctl::{self, Client, WorkspaceBasic},
+};
 
 use super::{
     WINDOW_APPEAR_TIMEOUT, WINDOW_POLL_INTERVAL, WORKSPACE_SWITCH_TIMEOUT, acquire_launch_lock,
     actions_layout::{run_commands, run_layout},
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanPolicy {
+    Prompt,
+    Clean,
+    Keep,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkspaceCleanAction {
@@ -28,7 +33,7 @@ enum WorkspaceCleanAction {
 
 #[derive(Clone, Debug)]
 struct CloseCandidate {
-    address: Address,
+    address: String,
     class: String,
     title: String,
 }
@@ -58,7 +63,7 @@ pub(crate) struct WorkspaceTarget {
 }
 
 #[derive(Clone, Debug)]
-enum WorkspaceTargetKind {
+pub(crate) enum WorkspaceTargetKind {
     Id(i32),
     Name(String),
     Special(Option<String>),
@@ -96,7 +101,7 @@ impl WorkspaceContext {
 }
 
 impl WorkspaceTarget {
-    fn from_raw(raw: &str) -> Self {
+    pub(crate) fn from_raw(raw: &str) -> Self {
         let trimmed = raw.trim();
         if let Some(name) = trimmed.strip_prefix("special:") {
             return Self {
@@ -165,15 +170,8 @@ impl WorkspaceTarget {
         }
     }
 
-    fn identifier(&self) -> WorkspaceIdentifierWithSpecial<'_> {
-        match &self.kind {
-            WorkspaceTargetKind::Id(id) => WorkspaceIdentifierWithSpecial::Id(*id),
-            WorkspaceTargetKind::Name(name) => WorkspaceIdentifierWithSpecial::Name(name.as_str()),
-            WorkspaceTargetKind::Special(None) => WorkspaceIdentifierWithSpecial::Special(None),
-            WorkspaceTargetKind::Special(Some(name)) => {
-                WorkspaceIdentifierWithSpecial::Special(Some(name.as_str()))
-            }
-        }
+    pub(crate) fn kind(&self) -> &WorkspaceTargetKind {
+        &self.kind
     }
 
     fn context(&self) -> WorkspaceContext {
@@ -212,9 +210,9 @@ fn workspace_override(ws: &Workset) -> Option<WorkspaceTarget> {
         .map(WorkspaceTarget::from_raw)
 }
 
-fn resolve_active_workspace(verbose: bool) -> Result<(WorkspaceContext, Clients)> {
-    let clients = Clients::get().context("failed to list Hyprland clients")?;
-    let active_client = Client::get_active().context("failed to get active window")?;
+fn resolve_active_workspace(verbose: bool) -> Result<(WorkspaceContext, Vec<Client>)> {
+    let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
+    let active_client = hyprctl::active_client().context("failed to get active window")?;
     if let Some(focused) = active_client {
         let ctx = WorkspaceContext::from_basic(focused.workspace);
         if verbose {
@@ -226,7 +224,8 @@ fn resolve_active_workspace(verbose: bool) -> Result<(WorkspaceContext, Clients)
         return Ok((ctx, clients));
     }
 
-    let monitor = Monitor::get_active().context("failed to get active monitor from Hyprland")?;
+    let monitor =
+        hyprctl::active_monitor().context("failed to get active monitor from Hyprland")?;
     let special_ctx = WorkspaceContext::from_basic(monitor.special_workspace.clone());
     let special_active =
         special_ctx.workspace.id != 0 || !special_ctx.workspace.name.trim().is_empty();
@@ -259,7 +258,7 @@ fn ensure_target_active(target: &WorkspaceTarget, verbose: bool) -> Result<Works
     if verbose {
         println!(" switching to {} before launch...", target.label());
     }
-    Dispatch::call(DispatchType::Workspace(target.identifier()))
+    hyprctl::focus_workspace(target)
         .with_context(|| format!("failed to switch to {}", target.label()))?;
 
     wait_for_target_workspace(target, verbose)
@@ -309,11 +308,11 @@ fn wait_for_target_workspace(target: &WorkspaceTarget, verbose: bool) -> Result<
     }
 }
 
-pub fn run_workset(ws: &Workset, verbose: bool, preconfirm_clean: bool) -> Result<()> {
+pub fn run_workset(ws: &Workset, verbose: bool, clean_policy: CleanPolicy) -> Result<()> {
     let _launch_lock = acquire_launch_lock(verbose)?;
     let (workspace_target, workspace_ctx) = resolve_launch_workspace(ws, verbose)?;
 
-    match clean_workspace(&workspace_ctx, verbose, preconfirm_clean)
+    match clean_workspace(&workspace_ctx, verbose, clean_policy)
         .context("failed to clean target workspace before launch")?
     {
         WorkspaceCleanAction::Proceed => {}
@@ -339,7 +338,7 @@ pub fn workspace_cleanup_status(target: Option<&Workset>) -> Result<WorkspaceCle
     let state = if let Some(ws) = target {
         if let Some(target_workspace) = workspace_override(ws) {
             let context = target_workspace.context();
-            let clients = Clients::get().context("failed to list Hyprland clients")?;
+            let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
             collect_workspace_state_with_clients(context, clients, false)?
         } else {
             collect_active_workspace_state(false)?
@@ -357,7 +356,7 @@ pub fn workspace_cleanup_status(target: Option<&Workset>) -> Result<WorkspaceCle
 fn clean_workspace(
     target_context: &WorkspaceContext,
     verbose: bool,
-    preconfirm: bool,
+    clean_policy: CleanPolicy,
 ) -> Result<WorkspaceCleanAction> {
     let state = collect_workspace_state(target_context.clone(), verbose)?;
     let label = state.context.label();
@@ -369,22 +368,41 @@ fn clean_workspace(
         return Ok(WorkspaceCleanAction::Proceed);
     }
 
-    if !preconfirm {
-        println!(
-            "{} has {} window(s). Close all before launching the workset? [y/N]",
-            label,
-            state.candidates.len()
-        );
-        print!("> ");
-        io::stdout().flush().context("failed to flush stdout")?;
+    match clean_policy {
+        CleanPolicy::Keep => {
+            if verbose {
+                println!(
+                    "closing skipped (--keep): keeping {} window(s) on {}",
+                    state.candidates.len(),
+                    label
+                );
+            }
+            return Ok(WorkspaceCleanAction::Proceed);
+        }
+        CleanPolicy::Clean => {}
+        CleanPolicy::Prompt => {
+            if !io::stdin().is_terminal() {
+                println!(
+                    "non-interactive stdin detected; keeping existing windows — pass --clean to close them"
+                );
+                return Ok(WorkspaceCleanAction::Proceed);
+            }
+            println!(
+                "{} has {} window(s). Close all before launching the workset? [y/N]",
+                label,
+                state.candidates.len()
+            );
+            print!("> ");
+            io::stdout().flush().context("failed to flush stdout")?;
 
-        let mut input = String::new();
-        io::stdin()
-            .read_line(&mut input)
-            .context("failed to read confirmation input")?;
-        let proceed = matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes");
-        if !proceed {
-            return Ok(WorkspaceCleanAction::Cancelled);
+            let mut input = String::new();
+            io::stdin()
+                .read_line(&mut input)
+                .context("failed to read confirmation input")?;
+            let proceed = matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+            if !proceed {
+                return Ok(WorkspaceCleanAction::Cancelled);
+            }
         }
     }
 
@@ -402,10 +420,8 @@ fn clean_workspace(
                 }
             );
         }
-        Dispatch::call(DispatchType::CloseWindow(WindowIdentifier::Address(
-            c.address.clone(),
-        )))
-        .with_context(|| format!("failed to close window {}", c.address))?;
+        hyprctl::close_window(&c.address)
+            .with_context(|| format!("failed to close window {}", c.address))?;
         closed += 1;
     }
     if closed > 0 {
@@ -420,7 +436,7 @@ fn collect_workspace_state(
     context: WorkspaceContext,
     verbose: bool,
 ) -> Result<ActiveWorkspaceState> {
-    let clients = Clients::get().context("failed to list Hyprland clients")?;
+    let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
     collect_workspace_state_with_clients(context, clients, verbose)
 }
 
@@ -432,7 +448,7 @@ fn collect_active_workspace_state(verbose: bool) -> Result<ActiveWorkspaceState>
 
 fn collect_workspace_state_with_clients(
     context: WorkspaceContext,
-    clients: Clients,
+    clients: Vec<Client>,
     verbose: bool,
 ) -> Result<ActiveWorkspaceState> {
     let self_pid = std::process::id() as i32;
@@ -472,7 +488,7 @@ fn wait_for_clients_at_most(workspace: &WorkspaceContext, max: usize, verbose: b
     let mut first_log = true;
     let label = workspace.label();
     loop {
-        let clients = Clients::get().context("failed to list Hyprland clients")?;
+        let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
         let count = clients
             .iter()
             .filter(|c| workspace.matches(&c.workspace))

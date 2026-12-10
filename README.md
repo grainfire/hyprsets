@@ -17,20 +17,20 @@ HyprSets is a TUI launcher for Hyprland worksets. Define a set of commands (and 
 
 ## Requirements
 - Hyprland session with `hyprctl` available on `PATH`.
-- Rust toolchain with edition 2024 support (e.g. Rust 1.80+).
+- Rust toolchain with edition 2024 and let-chains support (Rust 1.88+).
 - `python3` only when running `scripts/package.sh`.
 
 ## Installation
 From GitHub Releases (prebuilt artifacts):
 - Quick install of the latest `x86_64-unknown-linux-gnu` build (alias `TARGET_ALIAS=linux-x86_64` by default; set `TARGET` or `TARGET_ALIAS` to override):
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/agata/hyprsets/main/scripts/install-latest.sh)"
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/grainfire/hyprsets/main/scripts/install-latest.sh)"
 ```
-Manual install: download `hyprsets-<version>-<target>.tar.gz` from the [Releases page](https://github.com/agata/hyprsets/releases), extract it, then run the bundled `install.sh`. Checksum verification is optional via the matching `.sha256` file.
+Manual install: download `hyprsets-<version>-<target>.tar.gz` from the [Releases page](https://github.com/grainfire/hyprsets/releases), extract it, then run the bundled `install.sh`. Checksum verification is optional via the matching `.sha256` file.
 
 From source:
 ```bash
-git clone https://github.com/agata/hyprsets.git
+git clone https://github.com/grainfire/hyprsets.git
 cd hyprsets
 cargo install --path .
 # or
@@ -50,7 +50,7 @@ Artifacts are written under `dist/` and include a desktop entry and install scri
 If you installed from GitHub Releases, rerun the same install flow to overwrite the existing binary:
 - Quick install (latest release):
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/agata/hyprsets/main/scripts/install-latest.sh)"
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/grainfire/hyprsets/main/scripts/install-latest.sh)"
 ```
 - Manual install: download the new `hyprsets-<version>-<target>.tar.gz`, extract it, and run the bundled `install.sh` again.
 
@@ -68,7 +68,7 @@ Config path: `~/.config/hyprsets/hyprsets.toml` by default. Use `--config <path>
 
 Commands:
 - `hyprsets` — open the TUI home screen.
-- `hyprsets run <id>` — run a workset directly (no UI).
+- `hyprsets run <id> [--clean | --keep]` — run a workset directly (no UI). Pass `--clean` to close existing windows without prompting or `--keep` to leave them open; when stdin is non-interactive, existing windows are kept by default.
 - `hyprsets edit <id>` — open the layout editor for a workset.
 - `hyprsets version` — print the HyprSets version.
 - `-v` — print verbose launch logs (hyprctl operations, waits).
@@ -78,8 +78,8 @@ Launch behavior:
 - Slot/command launches wait 1s by default; set `wait_after_ms` on a layout slot to change the gap before the next slot (useful for slow-starting apps).
 - Without a layout, commands are executed sequentially with a short delay.
 - `workspace` (optional per workset) forces launch on a specific workspace name/ID or `special[:name]`; empty/missing uses the currently active workspace.
-- On launch it asks whether to close existing windows on the active workspace (skipped if none are present).
-- `HYPRSETS_INITIAL_SPLIT` can force the first split orientation when running layouts (`horizontal` or `vertical`; default `horizontal`).
+- On launch it asks whether to close existing windows on the active workspace (skipped if none are present; non-interactive runs keep existing windows unless `--clean` is passed).
+- Each split node's `direction` (`horizontal` or `vertical`) is enforced via Hyprland's layout `preselect` before launching its second child.
 
 ### Autostart on Hyprland login
 You can launch specific worksets automatically when Hyprland starts. Create worksets that target the workspaces you want, then call `hyprsets run <id>` from Hyprland's `exec-once` hooks.

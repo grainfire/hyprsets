@@ -2,7 +2,7 @@
 Type=Application
 Name=HyprSets
 Comment=Launch and edit Hyprland worksets
-Exec=alacritty --class TUI.float -e __HYPRSETS_BIN__
+Exec=xdg-terminal-exec --app-id=TUI.float -e __HYPRSETS_BIN__
 Icon=hyprsets
 Terminal=false
 Categories=Utility;

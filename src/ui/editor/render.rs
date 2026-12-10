@@ -98,11 +98,10 @@ impl EditorApp {
                     title,
                     if is_selected {
                         Style::default()
-                            .fg(Color::Black)
-                            .bg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD)
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::REVERSED | Modifier::BOLD)
                     } else {
-                        Style::default().fg(Color::White)
+                        Style::default().fg(Color::Reset)
                     },
                 ));
                 let inner = block.inner(area);
@@ -302,7 +301,7 @@ impl EditorApp {
         let block = Block::default()
             .title("Edit Slot")
             .borders(Borders::ALL)
-            .style(Style::default().bg(Color::Black));
+            .style(Style::default().bg(Color::Reset).fg(Color::Reset));
         let inner = block.inner(popup);
 
         f.render_widget(block, popup);
@@ -396,7 +395,7 @@ impl EditorApp {
         let block = Block::default()
             .title("Edit Workset Info")
             .borders(Borders::ALL)
-            .style(Style::default().bg(Color::Black));
+            .style(Style::default().bg(Color::Reset).fg(Color::Reset));
         let inner = block.inner(popup);
 
         let id_line = self.field_line("ID", &form.id, form.focus == DialogField::Id);
@@ -474,7 +473,7 @@ impl EditorApp {
         let block = Block::default()
             .title("Delete slot?")
             .borders(Borders::ALL)
-            .style(Style::default().bg(Color::Black));
+            .style(Style::default().bg(Color::Reset).fg(Color::Reset));
         let inner = block.inner(popup);
         let target = slot_id
             .map(|id| format!("#{}", id))

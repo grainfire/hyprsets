@@ -110,10 +110,8 @@ impl HomeApp {
             KeyCode::PageUp => self.move_selection(-(ui.visible_rows as isize), ui.visible_rows),
             KeyCode::PageDown => self.move_selection(ui.visible_rows as isize, ui.visible_rows),
             KeyCode::Home => self.select_index(0, ui.visible_rows),
-            KeyCode::End => {
-                if self.current_tab_len() > 0 {
-                    self.select_index(self.current_tab_len() - 1, ui.visible_rows);
-                }
+            KeyCode::End if self.current_tab_len() > 0 => {
+                self.select_index(self.current_tab_len() - 1, ui.visible_rows);
             }
             _ => {}
         }
@@ -178,15 +176,11 @@ impl HomeApp {
                     }
                 }
             },
-            KeyCode::Left => {
-                if form.focus == DialogField::Tab {
-                    cycle_new_dialog_tab(form, &tabs_snapshot, -1);
-                }
+            KeyCode::Left if form.focus == DialogField::Tab => {
+                cycle_new_dialog_tab(form, &tabs_snapshot, -1);
             }
-            KeyCode::Right => {
-                if form.focus == DialogField::Tab {
-                    cycle_new_dialog_tab(form, &tabs_snapshot, 1);
-                }
+            KeyCode::Right if form.focus == DialogField::Tab => {
+                cycle_new_dialog_tab(form, &tabs_snapshot, 1);
             }
             _ => {}
         }

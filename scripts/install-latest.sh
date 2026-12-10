@@ -21,7 +21,7 @@ resolve_target() {
 
 TARGET="${TARGET:-$(resolve_target)}"
 INSTALL_ARGS=${INSTALL_ARGS:---user}
-REPO="agata/hyprsets"
+REPO="grainfire/hyprsets"
 
 echo "==> Detecting latest release tag" >&2
 TAG="$(basename "$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")")"

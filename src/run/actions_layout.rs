@@ -4,13 +4,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use hyprland::{
-    data::{Client, Clients},
-    dispatch::{Dispatch, DispatchType, WindowIdentifier},
-    shared::{Address, HyprData, HyprDataActiveOptional},
-};
 
-use crate::config::{LayoutNode, WindowSlot, Workset};
+use crate::{
+    config::{LayoutNode, WindowSlot, Workset},
+    hyprctl,
+};
 
 use super::{
     HYPR_SPLIT_MAX, HYPR_SPLIT_MIN, SLOT_LAUNCH_DELAY, WINDOW_APPEAR_TIMEOUT, WINDOW_POLL_INTERVAL,
@@ -37,9 +35,9 @@ pub(crate) fn run_commands(
         } else {
             println!(" exec: {cmd}");
         }
-        let exec = build_exec_command(cmd, ws.cwd.as_deref(), [&ws.env]);
-        Dispatch::call(DispatchType::Exec(exec.as_str()))
-            .with_context(|| format!("failed to exec command: {cmd}"))?;
+        let exec = build_exec_command(cmd, ws.cwd.as_deref(), [&ws.env])
+            .with_context(|| format!("invalid exec configuration for command: {cmd}"))?;
+        hyprctl::exec_cmd(&exec).with_context(|| format!("failed to exec command: {cmd}"))?;
         if idx + 1 < cmds.len() {
             println!(
                 " waiting {} before next command...",
@@ -59,8 +57,8 @@ pub(crate) fn run_layout(
     workspace: &WorkspaceContext,
     workspace_target: &WorkspaceTarget,
 ) -> Result<()> {
-    let current_clients = Clients::get().context("failed to list Hyprland clients")?;
-    let mut known_clients: HashSet<Address> = current_clients
+    let current_clients = hyprctl::clients().context("failed to list Hyprland clients")?;
+    let mut known_clients: HashSet<String> = current_clients
         .iter()
         .filter(|c| workspace.matches(&c.workspace))
         .map(|c| c.address.clone())
@@ -97,9 +95,9 @@ fn run_layout_inner(
     base_clients: usize,
     pending_ratio: &mut Option<f32>,
     workspace_target: &WorkspaceTarget,
-    known_clients: &mut HashSet<Address>,
+    known_clients: &mut HashSet<String>,
     launched_slots: &mut HashSet<u32>,
-) -> Result<Option<Address>> {
+) -> Result<Option<String>> {
     match node {
         LayoutNode::Leaf(slot) => {
             if !launched_slots.insert(slot.slot_id) {
@@ -108,8 +106,10 @@ fn run_layout_inner(
             ensure_workspace_focus(workspace_target, verbose)?;
             println!(" slot #{} exec: {}", slot.slot_id, slot.command);
             let cwd = slot.cwd.as_deref().or(ws.cwd.as_deref());
-            let exec = build_exec_command(&slot.command, cwd, [&ws.env, &slot.env]);
-            Dispatch::call(DispatchType::Exec(exec.as_str()))
+            let exec = build_exec_command(&slot.command, cwd, [&ws.env, &slot.env]).with_context(
+                || format!("invalid exec configuration for slot #{}", slot.slot_id),
+            )?;
+            hyprctl::exec_cmd(&exec)
                 .with_context(|| format!("failed to exec slot #{} command", slot.slot_id))?;
             *launched += 1;
             let target_clients = base_clients + *launched;
@@ -193,6 +193,15 @@ fn run_layout_inner(
             } else {
                 ensure_workspace_focus(workspace_target, verbose)?;
             }
+            if verbose {
+                println!(
+                    " preselecting split direction: {}",
+                    hyprctl::format_layout_preselect(split.direction)
+                );
+            }
+            if let Err(err) = hyprctl::layout_preselect(split.direction) {
+                eprintln!(" split preselect skipped: {err}");
+            }
             let mut right_pending = Some(hypr_ratio);
             let right_anchor = run_layout_inner(
                 &split.right,
@@ -258,12 +267,14 @@ fn to_hypr_split_ratio(user_ratio: f32) -> f32 {
 }
 
 fn apply_split_ratio(hypr_ratio: f32, verbose: bool) {
-    let arg = format!("exact {:.3}", hypr_ratio);
     if verbose {
-        println!(" applying split ratio: splitratio {arg}");
+        println!(
+            " applying split ratio: {}",
+            hyprctl::format_layout_splitratio_exact(hypr_ratio)
+        );
     }
-    if let Err(err) = Dispatch::call(DispatchType::Custom("splitratio", arg.as_str())) {
-        eprintln!(" split ratio change skipped (splitratio {arg}): {err}");
+    if let Err(err) = hyprctl::layout_splitratio_exact(hypr_ratio) {
+        eprintln!(" split ratio change skipped (splitratio {hypr_ratio:.3} exact): {err}");
     }
 }
 
@@ -275,20 +286,19 @@ fn count_slots(node: &LayoutNode) -> usize {
 }
 
 fn focus_window(
-    addr: Address,
+    addr: String,
     workspace: &WorkspaceContext,
     verbose: bool,
     workspace_target: &WorkspaceTarget,
 ) -> Result<()> {
-    let id = WindowIdentifier::Address(addr.clone());
     if verbose {
         println!(" focusing window at address {addr}");
     }
-    Dispatch::call(DispatchType::FocusWindow(id))
+    hyprctl::focus_window(&addr)
         .with_context(|| format!("failed to focus window at address {addr}"))?;
     // keep workspace focus stable even if focuswindow was ignored
     ensure_workspace_focus(workspace_target, verbose)?;
-    let active = Client::get_active()
+    let active = hyprctl::active_client()
         .context("failed to get active window after focusing")?
         .filter(|c| workspace.matches(&c.workspace))
         .map(|c| c.address);
@@ -298,16 +308,16 @@ fn focus_window(
     Ok(())
 }
 
-fn active_address_on_workspace(workspace: &WorkspaceContext) -> Option<Address> {
-    Client::get_active()
+fn active_address_on_workspace(workspace: &WorkspaceContext) -> Option<String> {
+    hyprctl::active_client()
         .ok()
         .flatten()
         .filter(|c| workspace.matches(&c.workspace))
         .map(|c| c.address)
 }
 
-fn newly_added_address(workspace: &WorkspaceContext, known: &HashSet<Address>) -> Option<Address> {
-    Clients::get().ok().and_then(|clients| {
+fn newly_added_address(workspace: &WorkspaceContext, known: &HashSet<String>) -> Option<String> {
+    hyprctl::clients().ok().and_then(|clients| {
         clients
             .into_iter()
             .filter(|c| workspace.matches(&c.workspace))
@@ -327,9 +337,9 @@ fn run_left_anchor(
     base_clients: usize,
     pending_ratio: &mut Option<f32>,
     workspace_target: &WorkspaceTarget,
-    known_clients: &mut HashSet<Address>,
+    known_clients: &mut HashSet<String>,
     launched_slots: &mut HashSet<u32>,
-) -> Result<Option<Address>> {
+) -> Result<Option<String>> {
     match node {
         LayoutNode::Leaf(_) => run_layout_inner(
             node,
@@ -371,7 +381,7 @@ fn wait_for_clients_on_workspace(
     let label = workspace.label();
     loop {
         ensure_workspace_focus(workspace_target, verbose)?;
-        let clients = Clients::get().context("failed to list Hyprland clients")?;
+        let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
         let count = clients
             .iter()
             .filter(|c| workspace.matches(&c.workspace))

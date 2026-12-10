@@ -145,9 +145,8 @@ impl HomeApp {
             .style(Style::default())
             .highlight_style(
                 Style::default()
-                    .bg(Color::Cyan)
-                    .fg(Color::Black)
-                    .add_modifier(Modifier::BOLD),
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::REVERSED | Modifier::BOLD),
             );
 
         f.render_widget(tabs, area);
@@ -247,9 +246,8 @@ impl HomeApp {
             .block(Block::default().borders(Borders::LEFT | Borders::RIGHT | Borders::BOTTOM))
             .highlight_style(
                 Style::default()
-                    .bg(Color::Cyan)
-                    .fg(Color::Black)
-                    .add_modifier(Modifier::BOLD),
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::REVERSED | Modifier::BOLD),
             )
             .highlight_symbol("> ")
             .column_spacing(1);
@@ -347,7 +345,7 @@ impl HomeApp {
         let block = Block::default()
             .title("Delete workset?")
             .borders(Borders::ALL)
-            .style(Style::default().bg(Color::Black));
+            .style(Style::default().bg(Color::Reset).fg(Color::Reset));
         let popup_area = centered_rect(60, 40, area);
         let inner = block.inner(popup_area);
         let lines = vec![
@@ -365,7 +363,7 @@ impl HomeApp {
         let block = Block::default()
             .title("New Workset")
             .borders(Borders::ALL)
-            .style(Style::default().bg(Color::Black));
+            .style(Style::default().bg(Color::Reset).fg(Color::Reset));
         let popup_area = centered_rect(70, 50, area);
         let inner = block.inner(popup_area);
 
@@ -477,7 +475,7 @@ impl HomeApp {
         let block = Block::default()
             .title("Close existing windows?")
             .borders(Borders::ALL)
-            .style(Style::default().bg(Color::Black));
+            .style(Style::default().bg(Color::Reset).fg(Color::Reset));
         let popup_area = centered_rect(65, 40, area);
         let inner = block.inner(popup_area);
         let lines = vec![
@@ -499,7 +497,7 @@ impl HomeApp {
         let block = Block::default()
             .title("New Tab")
             .borders(Borders::ALL)
-            .style(Style::default().bg(Color::Black));
+            .style(Style::default().bg(Color::Reset).fg(Color::Reset));
         let popup_area = centered_rect(70, 50, area);
         let inner = block.inner(popup_area);
 
@@ -587,7 +585,7 @@ impl HomeApp {
         let block = Block::default()
             .title("Rename Tab")
             .borders(Borders::ALL)
-            .style(Style::default().bg(Color::Black));
+            .style(Style::default().bg(Color::Reset).fg(Color::Reset));
         let popup_area = centered_rect(60, 40, area);
         let inner = block.inner(popup_area);
         let lines = vec![
@@ -609,7 +607,7 @@ impl HomeApp {
         let block = Block::default()
             .title("Delete tab?")
             .borders(Borders::ALL)
-            .style(Style::default().bg(Color::Black));
+            .style(Style::default().bg(Color::Reset).fg(Color::Reset));
         let popup_area = centered_rect(55, 35, area);
         let inner = block.inner(popup_area);
         let lines = vec![
@@ -627,7 +625,7 @@ impl HomeApp {
         let block = Block::default()
             .title("Assign to tabs")
             .borders(Borders::ALL)
-            .style(Style::default().bg(Color::Black));
+            .style(Style::default().bg(Color::Reset).fg(Color::Reset));
         let popup_area = centered_rect(65, 60, area);
         let inner = block.inner(popup_area);
 
@@ -658,7 +656,7 @@ impl HomeApp {
         let block = Block::default()
             .title("Tab menu")
             .borders(Borders::ALL)
-            .style(Style::default().bg(Color::Black));
+            .style(Style::default().bg(Color::Reset).fg(Color::Reset));
         let popup_area = centered_rect(50, 45, area);
         let inner = block.inner(popup_area);
 

@@ -1,3 +1,4 @@
+use crate::config::write_atomic;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -47,7 +48,35 @@ impl AppState {
                 .with_context(|| format!("failed to create state dir: {}", parent.display()))?;
         }
         let serialized = toml::to_string_pretty(self).context("failed to serialize state")?;
-        fs::write(path, serialized)
+        write_atomic(path, &serialized)
             .with_context(|| format!("failed to write state file: {}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_state_save_is_atomic_and_cleans_up_temp_files() {
+        let dir = std::env::temp_dir().join(format!("hyprsets-state-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("state.toml");
+
+        let state = AppState {
+            last_tab_id: Some("work".into()),
+        };
+        state.save(&path).expect("state save should succeed");
+        let loaded = AppState::load(&path);
+        assert_eq!(loaded.last_tab_id.as_deref(), Some("work"));
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["state.toml"]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
