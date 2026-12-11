@@ -4,7 +4,7 @@ This directory contains the files bundled into the release tarball produced by `
 
 ## Included files
 - `bin/hyprsets`: Release-built binary
-- `share/applications/hyprsets.desktop`: Desktop entry; launches via Alacritty with `--class TUI.float` so Hyprland float rules are easy to apply
+- `share/applications/hyprsets.desktop`: Desktop entry; launches via `xdg-terminal-exec --app-id=TUI.float` so Hyprland/Omarchy floating rules apply automatically
 - `share/hyprsets/sample-worksets.toml`: Sample config for first-time setup
 - `install.sh`: Installer script
 - `CHECKSUMS.txt`: Checksums for files after extracting the tarball
@@ -25,4 +25,4 @@ sudo ./install.sh
 - `--force`: Overwrite existing config files (by default they are kept).
 
 ### Launching as floating on Hyprland
-The `.desktop` entry runs `alacritty --class TUI.float -e <bin>`. Apply a class-based rule like `windowrulev2 = float,class:TUI.float` on the Hyprland side. If you prefer a different terminal, edit the `.desktop` file (either before packaging or after running `install.sh`).
+The `.desktop` entry runs `xdg-terminal-exec --app-id=TUI.float -e <bin>`. Omarchy floats `TUI.float` out of the box; on a custom Hyprland config, match `TUI.float` in your window rules. Edit the `.desktop` file (before packaging or after running `install.sh`) if you prefer a different terminal command or app-id.

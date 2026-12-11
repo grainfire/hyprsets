@@ -1,96 +1,118 @@
 # HyprSets
 
-HyprSets is a TUI launcher for Hyprland worksets. Define a set of commands (and an optional tiled layout) once and launch them together. The app ships with a list view to pick or create worksets, plus a layout editor that mirrors Hyprland-style splits with mouse support.
+HyprSets is a fast, lightweight TUI and CLI launcher for Hyprland worksets — define or snapshot a set of apps and a tiled split layout, then reopen or organize whole workspaces from the terminal, a keybinding, or login startup.
+
+> **Maintained fork of [`agata/hyprsets`](https://github.com/agata/hyprsets):** Rebuilt around direct `hyprctl` JSON + Hyprland `0.55–0.57+` Lua dispatchers (`hl.dispatch`), workspace capture (CLI and in-app TUI), multi-workspace & multi-monitor sets, native Hyprland tab groups, window reuse, silent launching, and Omarchy desktop integration.
 
 ## Demo
 
 ![HyprSets screencast](demo.gif)
 
+## What's New & Fixed in This Fork
+
+- **Hyprland 0.55–0.57+ Lua Compatibility:** Removed the unmaintained `hyprland 0.4.0-beta.3` crate and replaced it with a direct `hyprctl` JSON + `hyprctl eval "hl.dispatch(...)"` engine across all dispatchers (`exec_cmd`, `focus`, `window.close`, `workspace.toggle_special`, `layout("splitratio <val> exact")`, `layout("preselect r/d")`, `window.move`, `workspace.move`, and `group.toggle`), checking both exit status and `"ok"` output.
+- **Enforced Split Directions:** Each split node's `direction` (`horizontal` or `vertical`) is enforced via `layout("preselect r")` / `layout("preselect d")` before launching the second pane rather than relying on automatic dwindle guessing.
+- **Live Workspace Capture (CLI & In-App TUI):** `hyprsets capture` and the Home TUI `[s Capture]` dialog snapshot active, named, or `--all-workspaces` desks — recursively inferring tiled split trees and ratios, collapsing native Hyprland tab groups into `group = [...]`, and resolving Omarchy `.desktop` apps, web apps, browsers, and terminal working directories.
+- **Multi-Workspace & Monitor Targeting:** A single workset can span multiple workspaces (`[[workset.workspaces]]`) and pin workspaces to monitors by name (`DP-1`, `eDP-1`) or description substring (`monitor`).
+- **Grouped / Tabbed Windows per Slot:** Slots support `group = [...]` to launch multiple windows stacked inside one native Hyprland tab group.
+- **Window Reuse & Race-Free Silent Launching:** `--reuse` (`reuse = true`) preserves and moves matching already-open windows (`match_class` or conservative command inference) instead of spawning duplicates; `--silent` (`silent = true`) uses Hyprland `exec_cmd(..., { workspace = "... silent" })`, tracks new clients globally to pull stray spawns back, and restores original focus.
+- **Safe Launch Modes & Non-Interactive CLI:** The TUI launch prompt offers `[y Close & launch]`, `[k Keep & launch]`, and `[n Cancel]`; the CLI adds `--clean` / `--keep` and safely keeps existing windows on non-TTY stdin.
+- **Light & Dark Theme Support + Reliability Fixes:** Removed hardcoded black/white TUI colors in favor of terminal-default `Color::Reset` + `Modifier::REVERSED`, added atomic config/state saves, added POSIX env-key validation and `export` scoping for compound commands, updated the `.desktop` entry to `xdg-terminal-exec --app-id=TUI.float`, and added `hyprsets list [--json]`.
+
 ## Features
-- TUI home screen to run, duplicate, reorder, or delete worksets with mouse or keyboard.
-- Tabbed workset list so you can group worksets, reorder tabs, and remember the last active tab.
-- Layout editor that lets you split slots horizontally/vertically, tweak ratios, and edit slot commands in place.
-- Launches worksets either sequentially or by walking the layout tree, waiting for windows to appear as it goes.
-- Per-workset workspace targeting, including special workspaces (scratchpads), or stick to the current workspace by default.
-- Prompts to close existing windows on the active workspace before launching to keep layouts clean.
-- Config stored in TOML under `~/.config/hyprsets/hyprsets.toml` (created automatically with a sample).
+- TUI home screen to launch, capture, create, duplicate, reorder, edit, or delete worksets with keyboard or mouse.
+- Category tabs inside the TUI to group worksets, reorder tabs, and remember the last active tab.
+- Visual layout editor to split slots horizontally/vertically, drag dividers, adjust ratios, and configure commands/delays.
+- Capture a live Hyprland workspace (or all normal workspaces) directly from `[s Capture]` in the TUI or `hyprsets capture` on the CLI.
+- Supports single-workspace layouts, multi-workspace worksets (`[[workset.workspaces]]`), monitor targeting, native Hyprland window groups (`group = [...]`), `--reuse`, and `--silent` background launches.
+- Clean config stored atomically in TOML at `~/.config/hyprsets/hyprsets.toml` (auto-created with a starter template).
 
 ## Requirements
-- Hyprland session with `hyprctl` available on `PATH`.
-- Rust toolchain with edition 2024 and let-chains support (Rust 1.88+).
+- Hyprland `0.55+` with Lua config / `hyprctl eval` support and `hyprctl` on `PATH` (tested on Hyprland `0.57.2` / Omarchy `4.6`).
+- Rust `1.88+` (Edition 2024 + `let_chains`).
 - `python3` only when running `scripts/package.sh`.
 
 ## Installation
-From GitHub Releases (prebuilt artifacts):
-- Quick install of the latest `x86_64-unknown-linux-gnu` build (alias `TARGET_ALIAS=linux-x86_64` by default; set `TARGET` or `TARGET_ALIAS` to override):
-```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/grainfire/hyprsets/main/scripts/install-latest.sh)"
-```
-Manual install: download `hyprsets-<version>-<target>.tar.gz` from the [Releases page](https://github.com/grainfire/hyprsets/releases), extract it, then run the bundled `install.sh`. Checksum verification is optional via the matching `.sha256` file.
 
-From source:
+### From source with `.desktop` launcher (recommended)
+Builds a release binary and installs `hyprsets` into `~/.local/bin/hyprsets` alongside `hyprsets.desktop` (`xdg-terminal-exec --app-id=TUI.float`) and a starter config:
+```bash
+git clone https://github.com/grainfire/hyprsets.git
+cd hyprsets
+./scripts/package.sh            # runs fmt + clippy + release build (use --skip-checks to skip fmt/clippy)
+./dist/hyprsets-*/install.sh --user
+```
+*(If your system uses a `rustup` override or `mise`, ensure Rust `1.88+` is active, e.g. `env RUSTUP_TOOLCHAIN=stable PATH="$HOME/.cargo/bin:$PATH" ./scripts/package.sh`.)*
+
+### Quick binary install via Cargo
 ```bash
 git clone https://github.com/grainfire/hyprsets.git
 cd hyprsets
 cargo install --path .
-# or
+# or build only:
 cargo build --release
 ```
-The binary will live at `~/.cargo/bin/hyprsets` (with `cargo install`) or `target/release/hyprsets`.
+The binary lives at `~/.cargo/bin/hyprsets` (with `cargo install`) or `target/release/hyprsets`.
 
-Packaged tarball:
-```bash
-./scripts/package.sh            # builds, fmt + clippy by default
-./scripts/package.sh --skip-checks   # skip fmt/clippy
-./scripts/package.sh --target <triple>   # cross target
-```
-Artifacts are written under `dist/` and include a desktop entry and install script.
+### Prebuilt releases (when published)
+Download `hyprsets-<version>-<target>.tar.gz` from the [Releases page](https://github.com/grainfire/hyprsets/releases) (or use [`scripts/install-latest.sh`](scripts/install-latest.sh) once releases are tagged), extract it, and run `./install.sh --user`.
 
 ## Updating
-If you installed from GitHub Releases, rerun the same install flow to overwrite the existing binary:
-- Quick install (latest release):
+From a cloned checkout (keeps your existing `~/.config/hyprsets/hyprsets.toml` via `--no-config`):
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/grainfire/hyprsets/main/scripts/install-latest.sh)"
+cd hyprsets
+git pull
+./scripts/package.sh
+./dist/hyprsets-*/install.sh --user --no-config
 ```
-- Manual install: download the new `hyprsets-<version>-<target>.tar.gz`, extract it, and run the bundled `install.sh` again.
-
-If you installed from source:
+Or if installed via `cargo install`:
 ```bash
 git pull
 cargo install --path . --force
-# or rebuild locally
-cargo build --release
 ```
-Rebuilding or reinstalling replaces the existing binary in `~/.cargo/bin/hyprsets` (or your `target/release/hyprsets` if you run it directly).
 
 ## Usage
-Config path: `~/.config/hyprsets/hyprsets.toml` by default. Use `--config <path>` to override. First run writes a sample file if none exists.
+Config path: `~/.config/hyprsets/hyprsets.toml` by default (override with `-c, --config <PATH>`). Pass `-v` anywhere for verbose `hyprctl` launch/wait logs.
 
-Commands:
+### Commands
 - `hyprsets` — open the TUI home screen.
-- `hyprsets run <id> [--clean | --keep] [--reuse] [--silent]` — run a workset directly (no UI).
-  - `--clean` closes existing windows without prompting; `--keep` leaves them open (default when stdin is non-interactive).
-  - `--reuse` reuses matching already-open windows instead of launching duplicates.
-  - `--silent` launches without switching focus away from the current workspace.
-- `hyprsets capture <id> [--workspace <ws>] [--all-workspaces] [--tab <id>] [--force] [--dry-run]` — capture a live Hyprland workspace (or every non-empty normal workspace with `--all-workspaces`) as a workset, inferring tiled split geometry, grouped tabs, and Omarchy-aware launch commands.
-  - Use `--name <NAME>` and `--desc <DESC>` to customize metadata, `--include-self` to include the terminal running `hyprsets`, `--force` to overwrite an existing ID, and `--dry-run` to print generated TOML to stdout without modifying the config file.
-- `hyprsets list [--json]` — list configured worksets with target workspaces, monitors, slot counts, flags, and tabs (`--json` outputs a machine-readable JSON array).
-- `hyprsets edit <id>` — open the layout editor for a workset.
-- `hyprsets version` — print the HyprSets version.
-- `-v` — print verbose launch logs (hyprctl operations, waits).
+- `hyprsets run <id> [--clean | --keep] [--reuse] [--silent]` — run a workset without the TUI:
+  - `--clean`: close existing windows on the target workspace(s) without prompting (preserves reusable matches when `--reuse` is active).
+  - `--keep`: leave existing windows open without prompting (also the safe default when stdin is non-interactive).
+  - `--reuse`: reuse matching already-open windows instead of launching duplicates.
+  - `--silent`: launch in the background via workspace launch rules and restore your original monitor/workspace focus afterward.
+- `hyprsets capture <id> [--name <NAME>] [--desc <DESC>] [--workspace <WS> | --all-workspaces] [--tab <TAB_ID>] [--force] [--include-self] [--dry-run]` — snapshot a live workspace (or all non-empty normal workspaces with `--all-workspaces`) as a workset:
+  - Infers the recursive tiled split tree, ratios, monitor, and native Hyprland tab groups (`group = [...]`).
+  - Resolves launch commands for Omarchy web apps (`omarchy-launch-webapp`), browsers (`omarchy-launch-browser`), `.desktop` entries, and plain terminals with working directories (`cwd`).
+  - Automatically excludes `hyprsets` itself and its parent terminal unless `--include-self` is passed; `--dry-run` prints generated TOML to stdout without touching your config file.
+- `hyprsets list [--json]` — list configured worksets with workspace targets, monitors, slot counts, flags, and tabs (`--json` outputs structured JSON).
+- `hyprsets edit <id>` — open the visual layout editor for a workset.
+- `hyprsets version` — print the installed version and exit.
 
-Launch behavior:
-- If a layout is present, HyprSets traverses it, launching each slot and applying split ratios as windows appear.
-- Slot/command launches wait 1s by default; set `wait_after_ms` on a layout slot to change the gap before the next slot (useful for slow-starting apps).
-- Without a layout, commands are executed sequentially with a short delay.
-- `workspace` (optional per workset) forces launch on a specific workspace name/ID or `special[:name]`; empty/missing uses the currently active workspace.
-- On launch it asks whether to close existing windows on the active workspace (skipped if none are present; non-interactive runs keep existing windows unless `--clean` is passed).
-- Each split node's `direction` (`horizontal` or `vertical`) is enforced via Hyprland's layout `preselect` before launching its second child.
+### Launch behavior
+- **Layout runs:** Each split enforces its `direction` (`horizontal` → `preselect r`, `vertical` → `preselect d`) and applies `splitratio <val> exact`. After each window appears, HyprSets waits `150ms` to settle by default (or `wait_after_ms` if configured on the slot), while catching windows that spawn on the wrong workspace and moving them back.
+- **Sequential runs (no layout):** Executes `commands` in order with a `1s` pause between launches.
+- **Workspace & monitor targeting:** `workspace` accepts a numeric ID, workspace name (`name:dev` or `dev`), or `special[:name]` (empty uses the active workspace). Optional `monitor` moves that workspace to a matching output by name or description substring.
+- **Existing windows prompt:**
+  - Interactive CLI: asks `[y/N]` unless `--clean` or `--keep` is passed (non-interactive runs default to keeping existing windows).
+  - TUI: opens the **Close existing windows?** modal with `[y Close & launch]`, `[k Keep & launch]`, and `[n Cancel]`.
 
-### Autostart on Hyprland login
-You can launch specific worksets automatically when Hyprland starts. Create worksets that target the workspaces you want, then call `hyprsets run <id>` from Hyprland's `exec-once` hooks.
+### Keybindings & Autostart (Omarchy / Hyprland Lua)
 
-Example worksets with explicit workspace targets:
+To bind **HyprSets** as a floating launcher in Omarchy (`~/.config/hypr/bindings.lua`):
+```lua
+-- Launch HyprSets in a floating Omarchy terminal (automatically ignored by Capture)
+o.bind("SUPER + SHIFT + H", "HyprSets", "uwsm-app -- xdg-terminal-exec --app-id=TUI.float -e $HOME/.local/bin/hyprsets")
+```
+
+To run worksets automatically on login in Hyprland Lua (`~/.config/hypr/autostart.lua`):
+```lua
+hl.exec_cmd("$HOME/.local/bin/hyprsets run ws-1 --keep --silent")
+hl.exec_cmd("$HOME/.local/bin/hyprsets run ws-scratch --keep --silent")
+```
+*(In a traditional `hyprland.conf`, use `exec-once = $HOME/.local/bin/hyprsets run ws-1 --keep --silent`.)*
+
+Example worksets for explicit workspaces:
 ```toml
 [[workset]]
 id = "ws-1"
@@ -98,7 +120,7 @@ name = "Project Atlas"
 workspace = "1"
 commands = [
   'kitty --title "API Logs" sh -c "cd ~/projects/atlas && tail -f logs/dev.log"',
-  'brave --new-window https://status.example.com'
+  'omarchy-launch-browser --new-window https://status.example.com'
 ]
 
 [[workset]]
@@ -108,38 +130,34 @@ workspace = "special:scratchpad"
 commands = [ 'kitty --title "Notes" nvim ~/notes/quick.md' ]
 ```
 
-Then add the launch commands to your Hyprland config (`$HOME` でユーザーごとのホームを参照できます):
-```
-exec-once = $HOME/.local/bin/hyprsets run ws-1
-exec-once = $HOME/.local/bin/hyprsets run ws-scratch
-```
-This will start HyprSets as part of your session startup and place each workset on its defined workspace (including special workspaces) without opening the TUI.
-
 ### TUI shortcuts
-Home:
-- `Enter` run, `e` edit, `n` new, `s` capture (open capture dialog to snapshot a live workspace), `c` duplicate, `d` delete (with confirm), `Shift+J/K` reorder, `a` assign tab, `t` tab menu, `q`/`Esc` quit.
-- Arrow keys or `j`/`k` to move; mouse click/scroll supported; toolbar buttons are clickable.
+**Home:**
+- `Enter` run, `e` edit, `n` new, `s` capture (snapshot live workspace), `c` duplicate, `d` delete (with confirm), `Shift+J`/`Shift+K` reorder, `a` assign tab, `t` tab menu, `0–9` quick-select, `Left`/`Right`/`Tab`/`BackTab` switch tabs, `q`/`Esc` quit.
+- Arrow keys or `j`/`k` to move; mouse click/double-click/scroll and clickable toolbar buttons supported.
 
-Editor:
+**Launch confirmation modal:**
+- `y` Close & launch, `k` Keep & launch, `n`/`Esc` Cancel.
+
+**Capture modal (`s`):**
+- Type `Name` (optional; blank uses workspace name), `Desc`, `ID`, or target `Workspace` (blank = active workspace).
+- `Space` toggles `All workspaces`, `Left`/`Right`/`Space` cycles UI `Tab`, `Tab`/`Shift+Tab` switches fields, `Enter` captures and saves, `Esc` cancels.
+
+**Editor:**
 - Navigation: `Tab`/`Shift+Tab` or `j`/`k`/`l` to move between slots.
 - Split: `h` for horizontal, `v` or `s` for vertical; drag split bars with the mouse.
 - Ratio: `+` / `-` to adjust the active split.
-- Commands: `Enter` or `c` to edit the current slot command.
-- Workset info: `e` or `F2` to edit name/description.
-- Delete slot: `x` or `d` (confirmation shown); `w` swaps the selected slot with the next one.
+- Commands & delay: `Enter` or `c` to edit the current slot command and optional `wait_after_ms`.
+- Workset info: `e` or `F2` to edit name, ID, target workspace, description, or tab.
+- Delete / swap: `x` or `d` to delete a slot (with confirmation); `w` swaps the selected slot with the next one.
 - `q`/`Esc` saves and returns.
 
-### Tabs
-- Enable tabs with `version = 2` (written automatically after adding a tab). Tabs are saved in `[[tab]]` entries; an implicit `All` tab is always available.
-- Each workset belongs to at most one tab. Tab membership can be changed from the home screen (shortcut `a`) or inside the workset editor.
-- Tab layout and selection:
-  - Tab order follows the config file; you can move tabs left/right via the tab menu (`t`).
-  - The last selected tab is persisted to `~/.config/hyprsets/state.toml`.
-  - `include_unassigned = true` pulls in worksets that aren’t listed in any tab (ID-sorted).
-- New worksets created from a user tab default to that tab; you can switch tab assignment in the creation dialog.
+### UI Tabs
+- Tabs at the top of the Home screen are **category folders inside HyprSets** (`version = 2` with `[[tab]]` entries alongside the built-in `All` tab) — separate from Hyprland native window tab groups (`group = [...]`).
+- Manage tab membership with `a` or open the tab menu with `t`.
+- Last selected tab is saved atomically to `~/.config/hyprsets/state.toml`.
 
 ## Configuration
-HyprSets writes a starter config automatically. A minimal example:
+HyprSets writes a starter config automatically if missing. Minimal single-workspace example:
 ```toml
 version = 1
 
@@ -147,19 +165,19 @@ version = 1
 id = "sample"
 name = "Sample Workset"
 desc = "Code + Browser example"
-workspace = ""   # optional; empty means use the active workspace
+workspace = ""   # optional; empty uses the active workspace
 
-# Used when no layout is defined (optional if you rely solely on the layout tree)
+# Fallback sequential commands when no layout tree is defined
 commands = [
   'code -n "$HOME/ws/demo"',
   'omarchy-launch-browser --new-window "https://example.com"'
 ]
 
-# Layout tree takes precedence over the sequential commands above
+# Layout tree takes precedence over commands
 [workset.layout]
 type = "split"
 direction = "horizontal"   # or "vertical"
-ratio = 1.2                # ratio between left/right (clamped for Hyprland)
+ratio = 1.2                # width/height ratio between left/right (or top/bottom)
 
 [workset.layout.left]
 type = "leaf"
@@ -172,19 +190,7 @@ slot_id = 2
 command = 'omarchy-launch-browser --new-window "https://example.com"'
 ```
 
-Notes:
-- `workspace` accepts a workspace name or numeric id. Use `special` or `special:<name>` to target scratchpad workspaces. Leaving it empty (or omitting it) keeps the "use current workspace" behavior.
-- `monitor` (optional on a workset or per `[[workset.workspaces]]` entry) moves the target workspace to a matching Hyprland monitor by name (e.g. `DP-1`, `eDP-1`) or description substring.
-- `reuse = true` and `silent = true` can be set persistently on a workset (or enabled per run with `--reuse` and `--silent`).
-- `match_class` (optional on a layout slot) overrides window class matching for `--reuse`; `group = [...]` launches additional commands as Hyprland tabbed windows inside the same slot.
-- `[[workset.workspaces]]` lets a single workset span multiple workspaces (and monitors), each with its own `workspace`, optional `monitor`, `commands`, `cwd`, `env`, and `layout`.
-- `cwd` and `env` can be set per workset, per workspace entry, or per slot; more specific values override defaults.
-- `ratio` is converted to Hyprland's `splitratio exact` and kept within a safe range.
-- Each layout slot can override the default 1s pause before the next slot with `wait_after_ms = <milliseconds>`; omit it to keep the default. Use this for slow-to-launch apps so the next slot waits for the window to appear. You can set this from the layout editor's slot dialog (Enter/`c` on a slot).
-- Slot `command` strings are executed via `hyprctl`, so shell features should be quoted accordingly.
-- Each workset must have a unique `id`; `name` and `desc` are shown in the UI.
-
-Example multi-workspace workset with `monitor`, `group`, `match_class`, `reuse`, and `silent`:
+Multi-workspace example with `monitor`, `group`, `match_class`, `reuse`, and `silent`:
 ```toml
 [[workset]]
 id = "studio"
@@ -222,9 +228,23 @@ monitor = "eDP-1"
 commands = ["omarchy-launch-webapp 'https://app.slack.com/client'"]
 ```
 
-## Development
-- Run `cargo fmt && cargo clippy -- -D warnings && cargo test` before pushing.
-- `scripts/package.sh` performs the same checks unless `--skip-checks` is used.
+Configuration notes:
+- `workspace` accepts a workspace ID, name, or `special[:name]`.
+- `monitor` moves the target workspace to a matching monitor by output name (e.g. `DP-1`, `eDP-1`) or description substring.
+- `reuse = true` and `silent = true` enable `--reuse` and `--silent` persistently on a workset.
+- `match_class` overrides window class matching for `--reuse`; `group = [...]` launches additional windows tabbed inside the same Hyprland window group.
+- `[[workset.workspaces]]` lets one workset span multiple workspaces and monitors, each with its own `workspace`, `monitor`, `commands`, `cwd`, `env`, and `layout`.
+- `cwd` and `env` can be set per workset, workspace entry, or slot (more specific layers override defaults; `env` keys must be valid POSIX names `[A-Za-z_][A-Za-z0-9_]*` and are exported for compound commands).
+- `wait_after_ms` on a layout slot overrides the default `150ms` settle pause after its window appears.
+- Slot `command` strings are executed through Hyprland's `hl.dsp.exec_cmd`, so shell quoting applies.
 
-## Status
-The project is now publicly available. Feedback and issues are welcome anytime.
+## Development
+- Run before pushing:
+  ```bash
+  cargo fmt --all -- --check
+  cargo clippy --all-targets --all-features -- -D warnings
+  cargo test --all-features
+  # Optional read-only smoke test against a running Hyprland session:
+  cargo test --all-features -- --ignored --nocapture
+  ```
+- `./scripts/package.sh` builds the release archive and runs `cargo fmt` + `cargo clippy` unless `--skip-checks` is passed.
