@@ -16,6 +16,7 @@ use ratatui::{Terminal, backend::CrosstermBackend, widgets::TableState};
 
 use crate::{
     config::AppConfig,
+    run::CleanPolicy,
     state::{AppState, default_state_path},
 };
 
@@ -32,7 +33,10 @@ const ALL_TAB_ID: &str = "all";
 #[derive(Debug, Clone)]
 pub enum HomeExit {
     Quit,
-    Run { id: String, preconfirm_clean: bool },
+    Run {
+        id: String,
+        clean_policy: CleanPolicy,
+    },
     Edit(String),
 }
 

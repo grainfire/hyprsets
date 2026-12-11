@@ -3,6 +3,8 @@ use std::time::Instant;
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 
+use crate::run::CleanPolicy;
+
 use super::{
     CaptureField, DialogField, HomeApp, HomeExit, LastClick, Mode, TabFormField, TabHitKind,
     TabMenuItem, ToolbarAction, UiMeta, cycle_dialog_tab,
@@ -27,14 +29,21 @@ impl HomeApp {
                 Ok(None)
             }
             Mode::ConfirmRun(state) => match key.code {
-                KeyCode::Char('y') => {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
                     self.mode = Mode::Normal;
                     Ok(Some(HomeExit::Run {
                         id: state.id,
-                        preconfirm_clean: true,
+                        clean_policy: CleanPolicy::Clean,
                     }))
                 }
-                KeyCode::Char('n') | KeyCode::Esc => {
+                KeyCode::Char('k') | KeyCode::Char('K') => {
+                    self.mode = Mode::Normal;
+                    Ok(Some(HomeExit::Run {
+                        id: state.id,
+                        clean_policy: CleanPolicy::Keep,
+                    }))
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     self.mode = Mode::Normal;
                     self.message = Some("Launch cancelled".into());
                     Ok(None)
@@ -786,5 +795,51 @@ mod tests {
         ws_named.name = "My Custom Name".into();
         apply_capture_name_fallback(&mut ws_named, "My Custom Name", false);
         assert_eq!(ws_named.name, "My Custom Name");
+    }
+
+    #[test]
+    fn confirm_run_handles_clean_keep_and_cancel() {
+        use crate::ui::home::ConfirmRunState;
+
+        let make_app = || {
+            let mut app = test_app_with_capture_dialog(vec![], vec![], default_capture_dialog());
+            app.mode = Mode::ConfirmRun(ConfirmRunState {
+                id: "ws-dev".into(),
+                workset_name: "Dev".into(),
+                workspace_name: "2".into(),
+                window_count: 3,
+            });
+            app
+        };
+
+        let mut app_clean = make_app();
+        let res_clean = app_clean
+            .handle_key(key(KeyCode::Char('y')), &UiMeta::default())
+            .unwrap();
+        assert!(matches!(
+            res_clean,
+            Some(HomeExit::Run { ref id, clean_policy: CleanPolicy::Clean }) if id == "ws-dev"
+        ));
+        assert!(matches!(app_clean.mode, Mode::Normal));
+
+        let mut app_keep = make_app();
+        let res_keep = app_keep
+            .handle_key(key(KeyCode::Char('k')), &UiMeta::default())
+            .unwrap();
+        assert!(matches!(
+            res_keep,
+            Some(HomeExit::Run { ref id, clean_policy: CleanPolicy::Keep }) if id == "ws-dev"
+        ));
+        assert!(matches!(app_keep.mode, Mode::Normal));
+
+        for cancel_key in [KeyCode::Char('n'), KeyCode::Esc] {
+            let mut app_cancel = make_app();
+            let res_cancel = app_cancel
+                .handle_key(key(cancel_key), &UiMeta::default())
+                .unwrap();
+            assert!(res_cancel.is_none());
+            assert!(matches!(app_cancel.mode, Mode::Normal));
+            assert_eq!(app_cancel.message.as_deref(), Some("Launch cancelled"));
+        }
     }
 }

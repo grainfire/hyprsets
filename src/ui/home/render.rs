@@ -615,7 +615,7 @@ impl HomeApp {
             .title("Close existing windows?")
             .borders(Borders::ALL)
             .style(Style::default().bg(Color::Reset).fg(Color::Reset));
-        let popup_area = centered_rect(65, 40, area);
+        let popup_area = centered_rect(70, 40, area);
         let inner = block.inner(popup_area);
         let lines = vec![
             Line::from(format!("Workset: {}", state.workset_name)),
@@ -625,7 +625,7 @@ impl HomeApp {
             )),
             Line::from("Close all of them before launching this workset?"),
             Line::from(" "),
-            Line::from("[y Yes]   [n No]"),
+            Line::from("[y Close & launch]   [k Keep & launch]   [n Cancel]"),
         ];
         f.render_widget(Clear, popup_area);
         f.render_widget(block, popup_area);

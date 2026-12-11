@@ -190,16 +190,8 @@ fn run_interactive(mut app_cfg: AppConfig, config_path: &Path, verbose: bool) ->
         let initial_selection = last_selected_id.take();
         match run_home(app_cfg.clone(), config_path, initial_selection)? {
             HomeExit::Quit => return Ok(()),
-            HomeExit::Run {
-                id,
-                preconfirm_clean,
-            } => {
+            HomeExit::Run { id, clean_policy } => {
                 let cfg = AppConfig::load_or_init(config_path)?;
-                let clean_policy = if preconfirm_clean {
-                    CleanPolicy::Clean
-                } else {
-                    CleanPolicy::Prompt
-                };
                 let opts = RunOptions {
                     verbose,
                     clean_policy,

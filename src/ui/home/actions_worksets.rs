@@ -6,7 +6,7 @@ use rand::{Rng, distributions::Alphanumeric};
 use crate::{
     capture::{CaptureOptions, capture_workset},
     config::Workset,
-    run::workspace_cleanup_status,
+    run::{CleanPolicy, workspace_cleanup_status},
 };
 
 use super::HomeApp;
@@ -26,7 +26,7 @@ impl HomeApp {
         if status.closable_windows == 0 {
             return Ok(Some(super::HomeExit::Run {
                 id,
-                preconfirm_clean: false,
+                clean_policy: CleanPolicy::Prompt,
             }));
         }
 
