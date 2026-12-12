@@ -8,7 +8,7 @@ use crate::{
     run::{WorkspaceTarget, WorkspaceTargetKind},
 };
 
-#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WorkspaceBasic {
     pub id: i32,

@@ -8,33 +8,48 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    ButtonHit, CaptureDialogState, CaptureField, ConfirmRunState, DialogField, HomeApp, Mode,
-    NewDialogState, TabAssignState, TabForm, TabFormField, TabHit, TabHitKind, TabMenuItem,
-    TabMenuState, TabRenameState, ToolbarAction, UiMeta,
+    CaptureDialogState, CaptureField, ConfirmRunState, DialogField, HomeApp, Mode, NewDialogState,
+    TabAssignState, TabForm, TabFormField, TabHit, TabHitKind, TabMenuItem, TabMenuState,
+    TabRenameState, ToolbarAction, UiMeta,
 };
+
+const BUTTONS: &[(ToolbarAction, &str)] = &[
+    (ToolbarAction::Run, "[Enter Run]"),
+    (ToolbarAction::Edit, "[e Edit]"),
+    (ToolbarAction::New, "[n New]"),
+    (ToolbarAction::Capture, "[s Capture]"),
+    (ToolbarAction::Clone, "[c Copy]"),
+    (ToolbarAction::MoveUp, "[K Move up]"),
+    (ToolbarAction::MoveDown, "[J Move down]"),
+    (ToolbarAction::Delete, "[d Delete]"),
+    (ToolbarAction::TabAssign, "[a Assign]"),
+    (ToolbarAction::TabMenu, "[t Tabs]"),
+    (ToolbarAction::Quit, "[q Quit]"),
+];
 
 impl HomeApp {
     pub(super) fn draw(&mut self, f: &mut Frame) -> UiMeta {
         let area = f.size();
+        let (toolbar_height, toolbar_hits) =
+            crate::ui::toolbar::draw(f, area, BUTTONS, self.hover_toolbar);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(3),
-                Constraint::Min(8),
+                Constraint::Min(1),
                 Constraint::Length(1),
-                Constraint::Length(1),
+                Constraint::Length(toolbar_height),
             ])
             .split(area);
 
         let tab_area = chunks[0];
         let list_area = chunks[1];
         let status_area = chunks[2];
-        let toolbar_area = chunks[3];
 
-        let visible_rows = list_area.height.saturating_sub(2) as usize; // header + bottom border
+        let visible_rows = list_area.height.saturating_sub(2).max(1) as usize; // header + bottom border
         let mut ui_meta = UiMeta {
-            visible_rows: visible_rows.max(1),
-            visible_offset: self.scroll,
+            visible_rows,
+            toolbar_hits,
             data_start_y: list_area.y.saturating_add(1), // header row
             ..UiMeta::default()
         };
@@ -42,7 +57,7 @@ impl HomeApp {
         ui_meta.tab_hits = self.render_tabs(f, tab_area, self.hover_tab);
         self.render_table(f, list_area, visible_rows);
         self.render_status(f, status_area);
-        ui_meta.toolbar_hits = self.render_toolbar(f, toolbar_area, self.hover_toolbar);
+        ui_meta.visible_offset = self.scroll;
 
         match &self.mode {
             Mode::ConfirmDelete { idx } => {
@@ -255,8 +270,14 @@ impl HomeApp {
             .highlight_symbol("> ")
             .column_spacing(1);
 
-        *self.table_state.offset_mut() = self.scroll;
-        f.render_stateful_widget(table, area, &mut self.table_state);
+        // The row slice already starts at the scroll offset.
+        let mut visible_state = ratatui::widgets::TableState::default();
+        visible_state.select(
+            self.table_state
+                .selected()
+                .map(|index| index.saturating_sub(start)),
+        );
+        f.render_stateful_widget(table, area, &mut visible_state);
     }
 
     fn render_status(&self, f: &mut Frame, area: Rect) {
@@ -284,62 +305,6 @@ impl HomeApp {
         let line = format!("{left}{pad}{pos}", pad = " ".repeat(spacing));
         let paragraph = Paragraph::new(Line::from(line));
         f.render_widget(paragraph, area);
-    }
-
-    fn render_toolbar(
-        &self,
-        f: &mut Frame,
-        area: Rect,
-        hover: Option<ToolbarAction>,
-    ) -> Vec<ButtonHit> {
-        let buttons = [
-            (ToolbarAction::Run, "[↵ Run]"),
-            (ToolbarAction::Edit, "[e Edit]"),
-            (ToolbarAction::New, "[n New]"),
-            (ToolbarAction::Capture, "[s Capture]"),
-            (ToolbarAction::Clone, "[c Copy]"),
-            (ToolbarAction::MoveUp, "[Shift+K MoveUp]"),
-            (ToolbarAction::MoveDown, "[Shift+J MoveDown]"),
-            (ToolbarAction::Delete, "[d Delete]"),
-            (ToolbarAction::TabAssign, "[a AssignTab]"),
-            (ToolbarAction::TabMenu, "[t TabMenu]"),
-            (ToolbarAction::Quit, "[q Quit]"),
-        ];
-
-        let mut spans: Vec<Span> = Vec::new();
-        let mut hits = Vec::new();
-        let mut cursor_x = area.x;
-        for (idx, (action, label)) in buttons.iter().enumerate() {
-            if idx == 0 {
-                cursor_x = area.x + 1;
-            } else {
-                spans.push(Span::raw(" "));
-                cursor_x += 1;
-            }
-            let width = UnicodeWidthStr::width(*label) as u16;
-            let start = cursor_x;
-            let end = cursor_x + width.saturating_sub(1);
-            hits.push(ButtonHit {
-                x_start: start,
-                x_end: end,
-                y: area.y,
-                action: *action,
-            });
-            let style = if Some(*action) == hover {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::UNDERLINED | Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            spans.push(Span::styled(*label, style));
-            cursor_x += width;
-        }
-
-        let line = Line::from(spans);
-        let paragraph = Paragraph::new(line).block(Block::default());
-        f.render_widget(paragraph, area);
-        hits
     }
 
     fn render_delete_modal(&self, f: &mut Frame, area: Rect, idx: usize) {
@@ -860,4 +825,9 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(popup_layout[1]);
 
     horizontal[1]
+}
+
+#[test]
+fn toolbar_wraps_whole_clickable_buttons() {
+    crate::ui::toolbar::check_buttons(BUTTONS);
 }

@@ -238,13 +238,7 @@ struct UiMeta {
     tab_hits: Vec<TabHit>,
 }
 
-#[derive(Debug, Clone)]
-struct ButtonHit {
-    x_start: u16,
-    x_end: u16,
-    y: u16,
-    action: ToolbarAction,
-}
+type ButtonHit = super::toolbar::ButtonHit<ToolbarAction>;
 
 #[derive(Debug, Clone)]
 struct NumericInput {

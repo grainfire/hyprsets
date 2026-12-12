@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{Result, bail};
 
-fn is_valid_env_key(key: &str) -> bool {
+pub(super) fn is_valid_env_key(key: &str) -> bool {
     let mut chars = key.chars();
     let Some(first) = chars.next() else {
         return false;

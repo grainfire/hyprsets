@@ -83,7 +83,7 @@ struct ActiveWorkspaceState {
 pub struct CleanupPlan {
     pub summary: String,
     // A newly opened or relocated window must never inherit confirmation.
-    windows: HashSet<(String, i32, i32)>,
+    windows: HashSet<(String, i32, WorkspaceBasic)>,
 }
 
 impl CleanupPlan {
@@ -91,9 +91,9 @@ impl CleanupPlan {
         self.windows.len()
     }
 
-    fn contains(&self, client: &Client) -> bool {
+    pub(super) fn contains(&self, client: &Client) -> bool {
         self.windows
-            .contains(&(client.address.clone(), client.pid, client.workspace.id))
+            .contains(&(client.address.clone(), client.pid, client.workspace.clone()))
     }
 }
 
@@ -119,7 +119,9 @@ impl WorkspaceContext {
     }
 
     pub(crate) fn matches(&self, other: &WorkspaceBasic) -> bool {
-        other.id == self.workspace.id
+        // Hyprland may omit special workspace IDs. Zero and our named
+        // target sentinel are placeholders, never proof of identity.
+        (other.id != 0 && other.id != i32::MAX && other.id == self.workspace.id)
             || (!self.workspace.name.is_empty() && other.name == self.workspace.name)
     }
 
@@ -434,7 +436,7 @@ pub(crate) fn ensure_workspace_focus(target: &WorkspaceTarget, verbose: bool) ->
 }
 
 // Resolve implicit destinations before any earlier entry changes focus.
-fn launch_targets(entries: &[EffectiveWorkspace]) -> Result<Vec<WorkspaceTarget>> {
+pub(super) fn launch_targets(entries: &[EffectiveWorkspace]) -> Result<Vec<WorkspaceTarget>> {
     let mut active = None;
     entries
         .iter()
@@ -595,7 +597,7 @@ pub fn workspace_cleanup_status(ws: &Workset) -> Result<CleanupPlan> {
     )
 }
 
-fn plan_cleanup(
+pub(super) fn plan_cleanup(
     entries: &[EffectiveWorkspace],
     targets: &[WorkspaceTarget],
     reuse: bool,
@@ -620,7 +622,7 @@ fn plan_cleanup(
                 && !reserved.contains(&client.address)
             {
                 plan.windows
-                    .insert((client.address.clone(), client.pid, client.workspace.id));
+                    .insert((client.address.clone(), client.pid, client.workspace.clone()));
             }
         }
         let count = plan.count() - before;

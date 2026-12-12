@@ -3,6 +3,13 @@
 All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
+### Added
+- Run `hyprsets validate` to check the saved configuration and local commands offline.
+- Run `hyprsets run <id> --dry-run` to preview cleanup, reuse, moves, and launches without changing the desktop.
+
+### Fixed
+- Home and editor shortcuts wrap at button boundaries and mouse targets follow the visible labels.
+- Special workspaces with missing numeric IDs are matched by name so cleanup cannot confuse two different special workspaces.
 
 ## [0.4.0] - 2026-12-12
 ### Added

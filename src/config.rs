@@ -132,14 +132,25 @@ impl AppConfig {
             if raw.trim().is_empty() {
                 return Self::write_default(path);
             }
-            let cfg: Self = toml::from_str(&raw)
-                .with_context(|| format!("failed to parse config file: {}", path.display()))?;
-            cfg.validate_tabs()?;
-            cfg.warn_tab_version();
-            return Ok(cfg);
+            return Self::parse(&raw, path);
         }
 
         Self::write_default(path)
+    }
+
+    /// Inspection commands must never create or replace a user's config.
+    pub fn read_only(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        Self::parse(&raw, path)
+    }
+
+    fn parse(raw: &str, path: &Path) -> Result<Self> {
+        let cfg: Self = toml::from_str(raw)
+            .with_context(|| format!("failed to parse config file: {}", path.display()))?;
+        cfg.validate_tabs()?;
+        cfg.warn_tab_version();
+        Ok(cfg)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {

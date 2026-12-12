@@ -57,6 +57,9 @@ enum Command {
         /// Launch without switching focus away from the current workspace
         #[arg(long)]
         silent: bool,
+        /// Preview launches, reuse and cleanup without changing any windows
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Open editor for a workset id
     Edit { id: String },
@@ -89,6 +92,8 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Check the config and local commands without starting apps or contacting Hyprland
+    Validate,
     /// List configured worksets
     List {
         /// Output worksets as a JSON array
@@ -146,8 +151,22 @@ fn try_main() -> Result<()> {
         return run_capture(&opts, &config_path);
     }
 
-    let app_cfg = AppConfig::load_or_init(&config_path)
-        .with_context(|| format!("failed to load config at {}", config_path.display()))?;
+    if matches!(cli.command, Some(Command::Validate)) {
+        let cfg = AppConfig::read_only(&config_path)?;
+        run::validate(&cfg)?;
+        println!(
+            "Valid configuration — {} workset(s) in {}",
+            cfg.worksets.len(),
+            config_path.display()
+        );
+        return Ok(());
+    }
+    let app_cfg = if matches!(cli.command, Some(Command::Run { dry_run: true, .. })) {
+        AppConfig::read_only(&config_path)
+    } else {
+        AppConfig::load_or_init(&config_path)
+    }
+    .with_context(|| format!("failed to load config at {}", config_path.display()))?;
 
     if let Some(Command::List { json }) = cli.command {
         return list_worksets(&app_cfg, json);
@@ -160,6 +179,7 @@ fn try_main() -> Result<()> {
             keep,
             reuse,
             silent,
+            dry_run,
         }) => {
             let opts = RunOptions {
                 verbose: cli.verbose > 0,
@@ -167,10 +187,15 @@ fn try_main() -> Result<()> {
                 reuse,
                 silent,
             };
+            if dry_run {
+                return run::preview(find_workset(&app_cfg, &id)?, opts);
+            }
             run_workset(&app_cfg, &id, opts)
         }
         Some(Command::Edit { id }) => edit_workset(config_path.as_path(), &id),
-        Some(Command::Capture { .. } | Command::List { .. } | Command::Version) => {
+        Some(
+            Command::Validate | Command::Capture { .. } | Command::List { .. } | Command::Version,
+        ) => {
             unreachable!("handled earlier")
         }
         None => run_interactive(app_cfg, config_path.as_path(), cli.verbose > 0),
@@ -441,6 +466,7 @@ mod tests {
                 keep,
                 reuse,
                 silent,
+                dry_run: false,
             }) => {
                 assert_eq!(id, "ws-1");
                 assert_eq!(clean_policy_from_flags(clean, keep), CleanPolicy::Prompt);
@@ -458,6 +484,7 @@ mod tests {
                 keep,
                 reuse,
                 silent,
+                dry_run: false,
             }) => {
                 assert_eq!(id, "ws-1");
                 assert_eq!(clean_policy_from_flags(clean, keep), CleanPolicy::Clean);
@@ -477,6 +504,7 @@ mod tests {
                 keep,
                 reuse,
                 silent,
+                dry_run: false,
             }) => {
                 assert_eq!(id, "ws-1");
                 assert_eq!(clean_policy_from_flags(clean, keep), CleanPolicy::Keep);

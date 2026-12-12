@@ -76,7 +76,9 @@ Config path: `~/.config/hyprsets/hyprsets.toml` by default (override with `-c, -
 
 ### Commands
 - `hyprsets` — open the TUI home screen.
-- `hyprsets run <id> [--clean | --keep] [--reuse] [--silent]` — run a workset without the TUI:
+- `hyprsets validate` — check the saved config without contacting Hyprland. Returns a nonzero exit code for invalid TOML, duplicate IDs, broken tab references, invalid layouts, missing directories, malformed environment keys, and missing commands. Checks literal executables against the effective working directory and `PATH`. It does not evaluate shell expressions or verify running window classes.
+- `hyprsets run <id> [--clean | --keep] [--reuse] [--silent] [--dry-run]` — run a workset without the TUI:
+  - `--dry-run` previews the selected workset using read-only Hyprland queries. It shows workspace and monitor targets, cleanup candidates, reuse, moves, grouped tabs, and launch commands. A missing `match_class` match can mean the app is closed or its class changed. Without a live session, the preview marks cleanup and reuse as unknown.
   - `--clean`: close existing windows on the target workspace(s) without prompting (preserves reusable matches when `--reuse` is active).
   - `--keep`: leave existing windows open without prompting (also the safe default when stdin is non-interactive).
   - `--reuse`: reuse matching already-open windows instead of launching duplicates.
@@ -88,6 +90,17 @@ Config path: `~/.config/hyprsets/hyprsets.toml` by default (override with `-c, -
 - `hyprsets list [--json]` — list configured worksets with workspace targets, monitors, slot counts, flags, and tabs (`--json` outputs structured JSON).
 - `hyprsets edit <id>` — open the visual layout editor for a workset.
 - `hyprsets version` — print the installed version and exit.
+
+### Check a workset before launching
+
+Use the ID from `hyprsets list`. For example, with the bundled sample config:
+
+```bash
+hyprsets -c packaging/sample-worksets.toml validate
+hyprsets -c packaging/sample-worksets.toml run sample --dry-run --clean --reuse
+```
+
+Both checks leave the config untouched, even if the file is missing. The preview never runs commands, closes windows, moves workspaces, or changes focus. It reflects a single snapshot, so the actual launch can differ if windows change. Checks run only on request.
 
 ### Launch behavior
 - **Layout runs:** Each split enforces its `direction` (`horizontal` → `preselect r`, `vertical` → `preselect d`) and applies `splitratio <val> exact`. After each window appears, HyprSets waits `150ms` to settle by default (or `wait_after_ms` if configured on the slot), while checking new windows against the slot being launched.
@@ -132,6 +145,9 @@ commands = [ 'kitty --title "Notes" nvim ~/notes/quick.md' ]
 ```
 
 ### TUI shortcuts
+
+The home and editor shortcut bars wrap onto extra rows as the terminal narrows. Uppercase `K` and `J` mean Shift+K and Shift+J.
+
 **Home:**
 - `Enter` run, `e` edit, `n` new, `s` capture (snapshot live workspace), `c` duplicate, `d` delete (with confirm), `Shift+J`/`Shift+K` reorder, `a` assign tab, `t` tab menu, `0–9` quick-select, `Left`/`Right`/`Tab`/`BackTab` switch tabs, `q`/`Esc` quit.
 - Arrow keys or `j`/`k` to move; mouse click/double-click/scroll and clickable toolbar buttons supported.

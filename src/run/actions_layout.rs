@@ -44,7 +44,7 @@ fn transient_slot(command: &str) -> WindowSlot {
     }
 }
 
-fn tokenize_command(cmd: &str) -> Vec<String> {
+pub(super) fn tokenize_command(cmd: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_single = false;
@@ -83,7 +83,7 @@ fn tokenize_command(cmd: &str) -> Vec<String> {
     tokens
 }
 
-fn is_env_assignment(token: &str) -> bool {
+pub(super) fn is_env_assignment(token: &str) -> bool {
     let Some((key, _)) = token.split_once('=') else {
         return false;
     };
@@ -235,32 +235,50 @@ pub(crate) fn collect_reusable_addresses(
     clients: &[Client],
     reserved: &mut HashSet<String>,
 ) {
-    let mut reserve = |slot: &WindowSlot| {
+    visit_commands(entry, &mut |slot, _| {
         if let Some(client) = find_reusable_client(slot, clients, reserved) {
             reserved.insert(client.address.clone());
         }
-    };
+    });
+}
+
+pub(super) fn visit_commands(
+    entry: &EffectiveWorkspace,
+    visit: &mut impl FnMut(&WindowSlot, Option<usize>),
+) {
     if let Some(layout) = &entry.layout {
-        visit_slots(layout, &mut reserve);
+        visit_slots(layout, false, visit);
     } else {
         for cmd in &entry.commands {
-            reserve(&transient_slot(cmd));
+            visit(&transient_slot(cmd), None);
         }
     }
 }
 
-fn visit_slots(node: &LayoutNode, visit: &mut impl FnMut(&WindowSlot)) {
-    match node {
-        LayoutNode::Leaf(slot) => {
-            visit(slot);
-            for cmd in &slot.group {
-                visit(&transient_slot(cmd));
+// Match run_layout_inner: launch the leftmost anchor, then the right
+// subtree, then the rest of the left subtree. Reuse depends on this order.
+fn visit_slots(
+    node: &LayoutNode,
+    skip_anchor: bool,
+    visit: &mut impl FnMut(&WindowSlot, Option<usize>),
+) {
+    if !skip_anchor {
+        let mut anchor = node;
+        while let LayoutNode::Split(split) = anchor {
+            anchor = &split.left;
+        }
+        if let LayoutNode::Leaf(slot) = anchor {
+            visit(slot, None);
+            for (i, cmd) in slot.group.iter().enumerate() {
+                let mut tab = transient_slot(cmd);
+                tab.cwd = slot.cwd.clone();
+                visit(&tab, Some(i + 1));
             }
         }
-        LayoutNode::Split(split) => {
-            visit_slots(&split.left, visit);
-            visit_slots(&split.right, visit);
-        }
+    }
+    if let LayoutNode::Split(split) = node {
+        visit_slots(&split.right, false, visit);
+        visit_slots(&split.left, true, visit);
     }
 }
 
@@ -1114,8 +1132,9 @@ mod tests {
             sample_client("other", "chat", ""),
             sample_client("ours", "Code", ""),
         ];
-        let ws = WorkspaceContext::from_basic(Default::default());
+        let ws = WorkspaceTarget::from_raw("1").context();
         let known = HashSet::from(["old".into()]);
+        clients[0].workspace.id = 1;
         clients[1].workspace.id = 3;
         clients[3].workspace.id = 4;
         clients[3].pid = 99;
@@ -1130,12 +1149,15 @@ mod tests {
 
     #[test]
     fn single_instance_fallback_requires_unique_matching_class() {
-        let ws = WorkspaceContext::from_basic(Default::default());
+        let ws = WorkspaceTarget::from_raw("1").context();
         let mut slot = sample_slot(1, "xdg-terminal-exec");
         let mut clients = vec![
             sample_client("a", "chat", ""),
             sample_client("b", "com.mitchellh.ghostty", ""),
         ];
+        for c in &mut clients {
+            c.workspace.id = 1;
+        }
         let known = HashSet::new();
         assert_eq!(
             select_new_client(&slot, &ws, &known, &clients, |_| false)
@@ -1144,6 +1166,7 @@ mod tests {
             "b"
         );
         clients.push(sample_client("c", "kitty", ""));
+        clients[2].workspace.id = 1;
         assert!(select_new_client(&slot, &ws, &known, &clients, |_| false).is_none());
         slot.match_class = Some("KITTY".into());
         assert_eq!(

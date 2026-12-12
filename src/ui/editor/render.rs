@@ -14,17 +14,31 @@ use super::{
     DialogField, EditorApp, Mode, Side, SlotField, ToolbarAction, UiMeta, layout::split_area,
 };
 
+const BUTTONS: &[(ToolbarAction, &str)] = &[
+    (ToolbarAction::Next, "[Tab Next]"),
+    (ToolbarAction::SplitH, "[h Split ←→]"),
+    (ToolbarAction::SplitV, "[v Split ↑↓]"),
+    (ToolbarAction::RatioUp, "[+ Ratio]"),
+    (ToolbarAction::RatioDown, "[- Ratio]"),
+    (ToolbarAction::Delete, "[D Delete]"),
+    (ToolbarAction::Swap, "[w Swap]"),
+    (ToolbarAction::EditCmd, "[Enter Command]"),
+    (ToolbarAction::EditWorkset, "[e Workset]"),
+    (ToolbarAction::Cancel, "[Esc Close]"),
+];
+
 impl EditorApp {
     pub(super) fn draw(&mut self, f: &mut Frame) -> UiMeta {
         let area = f.size();
+        let (toolbar_height, toolbar_hits) =
+            crate::ui::toolbar::draw(f, area, BUTTONS, self.hover_toolbar);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(2),
-                Constraint::Min(8),
-                Constraint::Length(2),
-                Constraint::Length(2),
-                Constraint::Length(2),
+                Constraint::Min(1),
+                Constraint::Length(1),
+                Constraint::Length(toolbar_height),
             ])
             .split(area);
 
@@ -66,7 +80,6 @@ impl EditorApp {
             &self.selected_path,
         );
         self.render_status(f, chunks[2], parent_split);
-        let toolbar_hits = self.render_toolbar(f, chunks[3], self.hover_toolbar);
 
         match &self.mode {
             Mode::EditSlot {
@@ -244,57 +257,6 @@ impl EditorApp {
             Span::raw(msg),
         ]);
         f.render_widget(Paragraph::new(line), area);
-    }
-
-    fn render_toolbar(
-        &self,
-        f: &mut Frame,
-        area: Rect,
-        hover: Option<ToolbarAction>,
-    ) -> Vec<super::ButtonHit> {
-        let mut spans: Vec<Span> = Vec::new();
-        let mut hits = Vec::new();
-        let mut cursor_x = area.x + 1;
-
-        let buttons = [
-            (ToolbarAction::Next, "[Tab Next]"),
-            (ToolbarAction::SplitH, "[h Split ←→]"),
-            (ToolbarAction::SplitV, "[v Split ↑↓]"),
-            (ToolbarAction::RatioUp, "[+ Ratio+]"),
-            (ToolbarAction::RatioDown, "[- Ratio-]"),
-            (ToolbarAction::Delete, "[D Delete]"),
-            (ToolbarAction::EditCmd, "[↵ Edit Cmd]"),
-            (ToolbarAction::Swap, "[w Swap]"),
-            (ToolbarAction::EditWorkset, "[e Title/Desc]"),
-            (ToolbarAction::Cancel, "[Esc Close]"),
-        ];
-
-        for (action, label) in buttons {
-            spans.push(Span::raw(" "));
-            cursor_x += 1;
-            let width = UnicodeWidthStr::width(label) as u16;
-            let start = cursor_x;
-            let end = cursor_x + width.saturating_sub(1);
-            let style = if Some(action) == hover {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-            } else {
-                Style::default()
-            };
-            spans.push(Span::styled(label, style));
-            hits.push(super::ButtonHit {
-                x_start: start,
-                x_end: end,
-                y: area.y,
-                action,
-            });
-            cursor_x += width;
-        }
-
-        let line = Line::from(spans);
-        f.render_widget(Paragraph::new(line), area);
-        hits
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -728,4 +690,9 @@ mod tests {
         assert_eq!(hit.boundary, boundary);
         assert!(hit_split(6, 4, &ui).is_none());
     }
+}
+
+#[test]
+fn toolbar_wraps_whole_clickable_buttons() {
+    crate::ui::toolbar::check_buttons(BUTTONS);
 }
