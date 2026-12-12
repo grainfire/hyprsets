@@ -3,6 +3,8 @@
 All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
+
+## [0.4.2] - 2026-12-12
 ### Added
 - Run `hyprsets validate` to check the saved configuration and local commands offline.
 - Run `hyprsets run <id> --dry-run` to preview cleanup, reuse, moves, and launches without changing the desktop.
