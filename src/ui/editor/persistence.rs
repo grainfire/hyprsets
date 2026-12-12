@@ -342,4 +342,69 @@ mod tests {
         assert!(selected.is_none());
         cleanup(&path);
     }
+
+    #[test]
+    fn editing_sequential_commands_preserves_order_and_launch_mode() {
+        let path = temp_config_path("sequential");
+        let mut ws = sample_workset("seq");
+        ws.commands = vec!["one".into(), "two".into(), "three".into()];
+        let mut app = super::super::EditorApp::new(ws, path.clone());
+        app.current_leaf_mut().unwrap().command = "edited".into();
+        app.mark_changed();
+        let cfg = AppConfig::load_or_init(&path).unwrap();
+        let saved = cfg.worksets.iter().find(|w| w.id == "seq").unwrap();
+        assert_eq!(saved.commands, ["edited", "two", "three"]);
+        assert!(saved.layout.is_none());
+        app.split_selected(SplitDirection::Vertical);
+        assert!(app.workset.layout.is_some());
+        assert_eq!(app.workset.commands, ["edited", "", "two", "three"]);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn switching_workspaces_edits_only_selected_entry() {
+        use crate::config::WorkspaceEntry;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let path = temp_config_path("nested");
+        let mut ws = sample_workset("multi");
+        ws.workspaces = vec![
+            WorkspaceEntry {
+                workspace: Some("1".into()),
+                commands: vec!["a".into(), "b".into()],
+                ..Default::default()
+            },
+            WorkspaceEntry {
+                workspace: Some("2".into()),
+                layout: Some(sample_leaf(7, "code")),
+                monitor: Some("DP-1".into()),
+                ..Default::default()
+            },
+        ];
+        let mut app = super::super::EditorApp::new(ws, path.clone());
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Char(']'))).unwrap();
+        assert_eq!(app.current_slot_id(), Some(7));
+        app.handle_key(key(KeyCode::Char('e'))).unwrap();
+        let super::super::Mode::EditWorkset { form } = &mut app.mode else {
+            panic!()
+        };
+        assert_eq!(form.workspace, "2");
+        form.workspace = "3".into();
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        app.handle_key(key(KeyCode::Char('h'))).unwrap();
+        app.handle_key(key(KeyCode::Char('['))).unwrap();
+        assert_eq!(app.current_leaf().unwrap().command, "a");
+        let cfg = AppConfig::load_or_init(&path).unwrap();
+        let saved = cfg.worksets.iter().find(|w| w.id == "multi").unwrap();
+        assert!(saved.layout.is_none() && saved.workspace.is_none() && saved.commands.is_empty());
+        assert_eq!(saved.workspaces[0].commands, ["a", "b"]);
+        assert!(saved.workspaces[0].layout.is_none());
+        assert_eq!(saved.workspaces[1].workspace.as_deref(), Some("3"));
+        assert_eq!(saved.workspaces[1].monitor.as_deref(), Some("DP-1"));
+        assert!(matches!(
+            saved.workspaces[1].layout,
+            Some(LayoutNode::Split(_))
+        ));
+        cleanup(&path);
+    }
 }

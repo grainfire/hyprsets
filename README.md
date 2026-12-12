@@ -15,7 +15,7 @@ HyprSets is a fast, lightweight TUI and CLI launcher for Hyprland worksets — d
 - **Live Workspace Capture (CLI & In-App TUI):** `hyprsets capture` and the Home TUI `[s Capture]` dialog snapshot active, named, or `--all-workspaces` desks — recursively inferring tiled split trees and ratios, collapsing native Hyprland tab groups into `group = [...]`, and resolving Omarchy `.desktop` apps, web apps, browsers, and terminal working directories.
 - **Multi-Workspace & Monitor Targeting:** A single workset can span multiple workspaces (`[[workset.workspaces]]`) and pin workspaces to monitors by name (`DP-1`, `eDP-1`) or description substring (`monitor`).
 - **Grouped / Tabbed Windows per Slot:** Slots support `group = [...]` to launch multiple windows stacked inside one native Hyprland tab group.
-- **Window Reuse & Race-Free Silent Launching:** `--reuse` (`reuse = true`) preserves and moves matching already-open windows (`match_class` or conservative command inference) instead of spawning duplicates; `--silent` (`silent = true`) uses Hyprland `exec_cmd(..., { workspace = "... silent" })`, tracks new clients globally to pull stray spawns back, and restores original focus.
+- **Window Reuse & Silent Launching:** `--reuse` (`reuse = true`) preserves and moves matching already-open windows (`match_class` or conservative command inference) instead of spawning duplicates; `--silent` (`silent = true`) uses Hyprland `exec_cmd(..., { workspace = "... silent" })`, checks launch identity before moving newly opened layout windows across workspaces, and restores original focus.
 - **Safe Launch Modes & Non-Interactive CLI:** The TUI launch prompt offers `[y Close & launch]`, `[k Keep & launch]`, and `[n Cancel]`; the CLI adds `--clean` / `--keep` and safely keeps existing windows on non-TTY stdin.
 - **Light & Dark Theme Support + Reliability Fixes:** Removed hardcoded black/white TUI colors in favor of terminal-default `Color::Reset` + `Modifier::REVERSED`, added atomic config/state saves, added POSIX env-key validation and `export` scoping for compound commands, updated the `.desktop` entry to `xdg-terminal-exec --app-id=TUI.float`, and added `hyprsets list [--json]`.
 
@@ -90,12 +90,13 @@ Config path: `~/.config/hyprsets/hyprsets.toml` by default (override with `-c, -
 - `hyprsets version` — print the installed version and exit.
 
 ### Launch behavior
-- **Layout runs:** Each split enforces its `direction` (`horizontal` → `preselect r`, `vertical` → `preselect d`) and applies `splitratio <val> exact`. After each window appears, HyprSets waits `150ms` to settle by default (or `wait_after_ms` if configured on the slot), while catching windows that spawn on the wrong workspace and moving them back.
+- **Layout runs:** Each split enforces its `direction` (`horizontal` → `preselect r`, `vertical` → `preselect d`) and applies `splitratio <val> exact`. After each window appears, HyprSets waits `150ms` to settle by default (or `wait_after_ms` if configured on the slot), while checking new windows against the slot being launched.
+- **Window matching** — Each layout slot and grouped tab gets a unique `HYPRSETS_LAUNCH_ID`. During launch, HyprSets checks that marker in the new process’s environment before moving a window from another workspace. Apps that open windows through an existing process or strip the marker can still match by class on the target workspace. If there is no unique match, the launch times out after 8 seconds. Set `match_class` for a slot whose application class differs from its command.
 - **Sequential runs (no layout):** Executes `commands` in order with a `1s` pause between launches.
-- **Workspace & monitor targeting:** `workspace` accepts a numeric ID, workspace name (`name:dev` or `dev`), or `special[:name]` (empty uses the active workspace). Optional `monitor` moves that workspace to a matching output by name or description substring.
+- **Workspace & monitor targeting:** `workspace` accepts a numeric ID, workspace name (`name:dev` or `dev`), or `special[:name]` (empty uses the workspace active at launch). Optional `monitor` moves that workspace to a matching output by name or description substring.
 - **Existing windows prompt:**
   - Interactive CLI: asks `[y/N]` unless `--clean` or `--keep` is passed (non-interactive runs default to keeping existing windows).
-  - TUI: opens the **Close existing windows?** modal with `[y Close & launch]`, `[k Keep & launch]`, and `[n Cancel]`.
+  - The TUI counts windows across all targets, excluding HyprSets, its parent terminals, and windows reserved for reuse anywhere in the workset. Only windows in the confirmation can be closed. The **Close existing windows?** modal offers `[y Close & launch]`, `[k Keep & launch]`, and `[n Cancel]`.
 
 ### Keybindings & Autostart (Omarchy / Hyprland Lua)
 
@@ -143,6 +144,8 @@ commands = [ 'kitty --title "Notes" nvim ~/notes/quick.md' ]
 - `Space` toggles `All workspaces`, `Left`/`Right`/`Space` cycles UI `Tab`, `Tab`/`Shift+Tab` switches fields, `Enter` captures and saves, `Esc` cancels.
 
 **Editor:**
+- Use `[` and `]` to switch between workspaces. Slot edits and the workspace target apply to the selected entry. The name, ID, description, and tab apply to the whole workset.
+- Command-only entries show all commands in launch order. Editing commands, swapping them, or changing metadata keeps sequential launching. Splitting, resizing, or setting a slot delay converts the selected entry to a tiled layout.
 - Navigation: `Tab`/`Shift+Tab` or `j`/`k`/`l` to move between slots.
 - Split: `h` for horizontal, `v` or `s` for vertical; drag split bars with the mouse.
 - Ratio: `+` / `-` to adjust the active split.
@@ -165,7 +168,7 @@ version = 1
 id = "sample"
 name = "Sample Workset"
 desc = "Code + Browser example"
-workspace = ""   # optional; empty uses the active workspace
+workspace = ""   # optional; empty uses the workspace active at launch
 
 # Fallback sequential commands when no layout tree is defined
 commands = [
@@ -232,7 +235,7 @@ Configuration notes:
 - `workspace` accepts a workspace ID, name, or `special[:name]`.
 - `monitor` moves the target workspace to a matching monitor by output name (e.g. `DP-1`, `eDP-1`) or description substring.
 - `reuse = true` and `silent = true` enable `--reuse` and `--silent` persistently on a workset.
-- `match_class` overrides window class matching for `--reuse`; `group = [...]` launches additional windows tabbed inside the same Hyprland window group.
+- `match_class` overrides window class matching for new layout windows and `--reuse`; `group = [...]` launches additional windows tabbed inside the same Hyprland window group.
 - `[[workset.workspaces]]` lets one workset span multiple workspaces and monitors, each with its own `workspace`, `monitor`, `commands`, `cwd`, `env`, and `layout`.
 - `cwd` and `env` can be set per workset, workspace entry, or slot (more specific layers override defaults; `env` keys must be valid POSIX names `[A-Za-z_][A-Za-z0-9_]*` and are exported for compound commands).
 - `wait_after_ms` on a layout slot overrides the default `150ms` settle pause after its window appears.

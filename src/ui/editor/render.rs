@@ -37,7 +37,19 @@ impl EditorApp {
             header_spans.push(Span::raw(&self.workset.desc));
             header_spans.push(Span::raw(")"));
         }
-        let header = Paragraph::new(Line::from(header_spans));
+        let mut detail = String::new();
+        if let Some(entry) = self.workset.workspaces.get(self.workspace_index) {
+            detail = format!(
+                "[ / ] Workspace {}/{}  {}   ",
+                self.workspace_index + 1,
+                self.workset.workspaces.len(),
+                entry.workspace.as_deref().unwrap_or("active")
+            );
+        }
+        if self.sequential {
+            detail.push_str("Sequential • split, resize or set a delay to convert to tiled");
+        }
+        let header = Paragraph::new(vec![Line::from(header_spans), Line::from(detail)]);
         f.render_widget(header, chunks[0]);
 
         let mut parent_split = None;

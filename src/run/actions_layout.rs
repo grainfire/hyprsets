@@ -233,49 +233,33 @@ pub(crate) fn find_reusable_client<'a>(
 pub(crate) fn collect_reusable_addresses(
     entry: &EffectiveWorkspace,
     clients: &[Client],
-    already_claimed: &HashSet<String>,
-) -> HashSet<String> {
-    let mut sim_claimed = already_claimed.clone();
-    let mut preserved = HashSet::new();
-
+    reserved: &mut HashSet<String>,
+) {
+    let mut reserve = |slot: &WindowSlot| {
+        if let Some(client) = find_reusable_client(slot, clients, reserved) {
+            reserved.insert(client.address.clone());
+        }
+    };
     if let Some(layout) = &entry.layout {
-        collect_reusable_from_layout(layout, clients, &mut sim_claimed, &mut preserved);
+        visit_slots(layout, &mut reserve);
     } else {
         for cmd in &entry.commands {
-            let slot = transient_slot(cmd);
-            if let Some(found) = find_reusable_client(&slot, clients, &sim_claimed) {
-                sim_claimed.insert(found.address.clone());
-                preserved.insert(found.address.clone());
-            }
+            reserve(&transient_slot(cmd));
         }
     }
-
-    preserved
 }
 
-fn collect_reusable_from_layout(
-    node: &LayoutNode,
-    clients: &[Client],
-    sim_claimed: &mut HashSet<String>,
-    preserved: &mut HashSet<String>,
-) {
+fn visit_slots(node: &LayoutNode, visit: &mut impl FnMut(&WindowSlot)) {
     match node {
         LayoutNode::Leaf(slot) => {
-            if let Some(found) = find_reusable_client(slot, clients, sim_claimed) {
-                sim_claimed.insert(found.address.clone());
-                preserved.insert(found.address.clone());
-            }
-            for tab_cmd in &slot.group {
-                let tab_slot = transient_slot(tab_cmd);
-                if let Some(found) = find_reusable_client(&tab_slot, clients, sim_claimed) {
-                    sim_claimed.insert(found.address.clone());
-                    preserved.insert(found.address.clone());
-                }
+            visit(slot);
+            for cmd in &slot.group {
+                visit(&transient_slot(cmd));
             }
         }
         LayoutNode::Split(split) => {
-            collect_reusable_from_layout(&split.left, clients, sim_claimed, preserved);
-            collect_reusable_from_layout(&split.right, clients, sim_claimed, preserved);
+            visit_slots(&split.left, visit);
+            visit_slots(&split.right, visit);
         }
     }
 }
@@ -304,34 +288,103 @@ fn exec_on_target(exec: &str, workspace_target: &WorkspaceTarget, silent: bool) 
     }
 }
 
-fn refresh_global_known(global_known: &mut HashSet<String>) -> Result<()> {
-    let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
-    for c in clients {
-        global_known.insert(c.address);
+// Single-instance applications can open windows in an older process.
+// Only accept a unique class match on the destination in that case.
+fn matches_launch_class(slot: &WindowSlot, client: &Client) -> bool {
+    if find_reusable_client(slot, std::slice::from_ref(client), &HashSet::new()).is_some() {
+        return true;
     }
-    Ok(())
+    if slot
+        .match_class
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    let Some((exe, args)) = extract_launched_command(&slot.command) else {
+        return false;
+    };
+    let exe = exe.to_ascii_lowercase();
+    [&client.class, &client.initial_class].iter().any(|class| {
+        let class = class.to_ascii_lowercase();
+        if class.is_empty() {
+            return false;
+        }
+        if let Some(id) = args.iter().find_map(|a| a.strip_prefix("--app-id=")) {
+            return class.eq_ignore_ascii_case(id);
+        }
+        match exe.as_str() {
+            "omarchy-launch-terminal" | "xdg-terminal-exec" => {
+                crate::capture::is_terminal_class(&class)
+            }
+            "omarchy-launch-browser" => {
+                crate::capture::BROWSERS.contains(&class.as_str())
+                    || matches!(class.as_str(), "firefox" | "brave" | "zen")
+            }
+            _ => class == exe || class.rsplit('.').next() == Some(exe.as_str()),
+        }
+    })
 }
 
-fn wait_for_new_client(
+fn select_new_client<'a>(
+    slot: &WindowSlot,
     workspace: &WorkspaceContext,
-    workspace_target: &WorkspaceTarget,
-    global_known: &mut HashSet<String>,
-    opts: RunOptions,
-    needs_focus: bool,
-) -> Result<String> {
+    known: &HashSet<String>,
+    clients: &'a [Client],
+    mut tagged: impl FnMut(i32) -> bool,
+) -> Option<&'a Client> {
+    let mut fallback = None;
+    let mut ambiguous = false;
+    for c in clients
+        .iter()
+        .filter(|c| !c.address.is_empty() && !known.contains(&c.address))
+    {
+        let explicit = slot
+            .match_class
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if explicit && !matches_launch_class(slot, c) {
+            continue;
+        }
+        if tagged(c.pid) {
+            return Some(c);
+        }
+        if workspace.matches(&c.workspace) && (explicit || matches_launch_class(slot, c)) {
+            ambiguous |= fallback.is_some();
+            fallback = Some(c);
+        }
+    }
+    if ambiguous { None } else { fallback }
+}
+
+fn launch_slot(exec: &str, slot: &WindowSlot, state: &LayoutRunState<'_>) -> Result<String> {
+    let workspace = state.workspace;
+    let workspace_target = state.workspace_target;
+    let opts = state.opts;
+    let known = hyprctl::clients()?.into_iter().map(|c| c.address).collect();
+    let marker = format!("HYPRSETS_LAUNCH_ID={:032x}", rand::random::<u128>());
+    exec_on_target(
+        &format!("export {marker} && {exec}"),
+        workspace_target,
+        opts.silent,
+    )?;
+    // Read each new process at most once during this bounded launch wait.
+    let mut tagged = HashMap::new();
     let deadline = Instant::now() + WINDOW_APPEAR_TIMEOUT;
     let mut first_log = true;
     let label = workspace.label();
 
     loop {
         let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
-        if let Some(new_client) = clients
-            .into_iter()
-            .find(|c| !global_known.contains(&c.address))
-        {
+        if let Some(new_client) = select_new_client(slot, workspace, &known, &clients, |pid| {
+            pid > 0
+                && *tagged.entry(pid).or_insert_with(|| {
+                    std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|env| {
+                        env.split(|b| *b == 0).any(|item| item == marker.as_bytes())
+                    })
+                })
+        }) {
             let addr = new_client.address.clone();
-            global_known.insert(addr.clone());
-
             if !workspace.matches(&new_client.workspace) {
                 if opts.verbose {
                     println!(
@@ -339,28 +392,21 @@ fn wait_for_new_client(
                         addr, new_client.class, new_client.workspace.name, label
                     );
                 }
-                let follow = !opts.silent || needs_focus;
-                hyprctl::move_window_to_workspace(
-                    &addr,
-                    &workspace_target.hypr_rule_spec(),
-                    follow,
-                )
-                .with_context(|| {
-                    format!(
-                        "failed to move window {addr} to {}",
-                        workspace_target.hypr_rule_spec()
-                    )
-                })?;
-                if follow {
-                    let _ = hyprctl::focus_window(&addr);
-                }
+                hyprctl::move_window_to_workspace(&addr, &workspace_target.hypr_rule_spec(), true)
+                    .with_context(|| {
+                        format!(
+                            "failed to move window {addr} to {}",
+                            workspace_target.hypr_rule_spec()
+                        )
+                    })?;
+                let _ = hyprctl::focus_window(&addr);
             }
             return Ok(addr);
         }
 
         if Instant::now() >= deadline {
             bail!(
-                "{}: timed out after {:?} waiting for new window",
+                "{}: timed out after {:?} waiting for a matching window (check match_class)",
                 label,
                 WINDOW_APPEAR_TIMEOUT
             );
@@ -387,9 +433,6 @@ pub(crate) fn run_commands(
         return Ok(());
     }
 
-    let mut global_known: HashSet<String> = HashSet::new();
-    refresh_global_known(&mut global_known)?;
-
     for (idx, cmd) in cmds.iter().enumerate() {
         if opts.reuse {
             let slot = transient_slot(cmd);
@@ -397,7 +440,6 @@ pub(crate) fn run_commands(
             if let Some(reused) = find_reusable_client(&slot, &clients, claimed) {
                 let addr = reused.address.clone();
                 claimed.insert(addr.clone());
-                global_known.insert(addr.clone());
                 println!(" reuse: {cmd} -> {} ({addr})", reused.class);
                 if !workspace.matches(&reused.workspace) {
                     hyprctl::move_window_to_workspace(
@@ -417,7 +459,6 @@ pub(crate) fn run_commands(
         if !opts.silent {
             ensure_workspace_focus(workspace_target, opts.verbose)?;
         }
-        refresh_global_known(&mut global_known)?;
 
         if opts.verbose {
             println!(" exec[{idx}]: {cmd}");
@@ -446,8 +487,6 @@ struct LayoutRunState<'a> {
     workspace_target: &'a WorkspaceTarget,
     launched: usize,
     total_slots: usize,
-    known_clients: HashSet<String>,
-    global_known: HashSet<String>,
     launched_slots: HashSet<u32>,
     claimed: &'a mut HashSet<String>,
 }
@@ -460,14 +499,6 @@ pub(crate) fn run_layout(
     workspace_target: &WorkspaceTarget,
     claimed: &mut HashSet<String>,
 ) -> Result<()> {
-    let current_clients = hyprctl::clients().context("failed to list Hyprland clients")?;
-    let known_clients: HashSet<String> = current_clients
-        .iter()
-        .filter(|c| workspace.matches(&c.workspace))
-        .map(|c| c.address.clone())
-        .collect();
-    let global_known: HashSet<String> = current_clients.into_iter().map(|c| c.address).collect();
-
     let mut state = LayoutRunState {
         entry,
         opts,
@@ -475,8 +506,6 @@ pub(crate) fn run_layout(
         workspace_target,
         launched: 0,
         total_slots: count_slots(node),
-        known_clients,
-        global_known,
         launched_slots: HashSet::new(),
         claimed,
     };
@@ -601,8 +630,6 @@ fn acquire_slot_window(
                 slot.slot_id, slot.command, reused.class
             );
             state.claimed.insert(addr.clone());
-            state.known_clients.insert(addr.clone());
-            state.global_known.insert(addr.clone());
             state.launched += 1;
 
             if !state.workspace.matches(&reused.workspace) {
@@ -632,24 +659,14 @@ fn acquire_slot_window(
     }
 
     println!(" slot #{} exec: {}", slot.slot_id, slot.command);
-    refresh_global_known(&mut state.global_known)?;
 
     let cwd = slot.cwd.as_deref().or(state.entry.cwd.as_deref());
     let exec = build_exec_command(&slot.command, cwd, [&state.entry.env, &slot.env])
         .with_context(|| format!("invalid exec configuration for slot #{}", slot.slot_id))?;
-    exec_on_target(&exec, state.workspace_target, state.opts.silent)
-        .with_context(|| format!("failed to exec slot #{} command", slot.slot_id))?;
+    let addr = launch_slot(&exec, slot, state)
+        .with_context(|| format!("failed to launch slot #{}", slot.slot_id))?;
     state.launched += 1;
-
-    let addr = wait_for_new_client(
-        state.workspace,
-        state.workspace_target,
-        &mut state.global_known,
-        state.opts,
-        true,
-    )?;
     state.claimed.insert(addr.clone());
-    state.known_clients.insert(addr.clone());
 
     if let Some(ratio) = pending_ratio.take() {
         let _ = focus_window(
@@ -694,8 +711,8 @@ fn attach_group_tabs(
     }
 
     for (tab_idx, tab_cmd) in slot.group.iter().enumerate() {
+        let tab_slot = transient_slot(tab_cmd);
         if state.opts.reuse {
-            let tab_slot = transient_slot(tab_cmd);
             let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
             if let Some(reused) = find_reusable_client(&tab_slot, &clients, state.claimed) {
                 let tab_addr = reused.address.clone();
@@ -704,8 +721,6 @@ fn attach_group_tabs(
                     slot.slot_id, tab_idx, tab_cmd, reused.class
                 );
                 state.claimed.insert(tab_addr.clone());
-                state.known_clients.insert(tab_addr.clone());
-                state.global_known.insert(tab_addr.clone());
                 if !state.workspace.matches(&reused.workspace) {
                     hyprctl::move_window_to_workspace(
                         &tab_addr,
@@ -736,7 +751,6 @@ fn attach_group_tabs(
             state.opts.verbose,
             state.workspace_target,
         )?;
-        refresh_global_known(&mut state.global_known)?;
 
         println!(
             " slot #{} group[{}] exec: {}",
@@ -750,22 +764,9 @@ fn attach_group_tabs(
                     slot.slot_id
                 )
             })?;
-        exec_on_target(&exec, state.workspace_target, state.opts.silent).with_context(|| {
-            format!(
-                "failed to exec slot #{} group[{tab_idx}] command",
-                slot.slot_id
-            )
-        })?;
-
-        let tab_addr = wait_for_new_client(
-            state.workspace,
-            state.workspace_target,
-            &mut state.global_known,
-            state.opts,
-            true,
-        )?;
+        let tab_addr = launch_slot(&exec, &tab_slot, state)
+            .with_context(|| format!("failed to launch slot #{} group[{tab_idx}]", slot.slot_id))?;
         state.claimed.insert(tab_addr.clone());
-        state.known_clients.insert(tab_addr.clone());
 
         ensure_tab_grouped(
             &tab_addr,
@@ -1097,9 +1098,59 @@ mod tests {
             sample_client("0x2", "firefox", "firefox"),
             sample_client("0x3", "kitty", "kitty"),
         ];
-        let preserved = collect_reusable_addresses(&entry, &clients, &HashSet::new());
+        let mut preserved = HashSet::new();
+        collect_reusable_addresses(&entry, &clients, &mut preserved);
         assert!(preserved.contains("0x1"));
         assert!(preserved.contains("0x2"));
         assert!(!preserved.contains("0x3"));
+    }
+
+    #[test]
+    fn unrelated_windows_are_never_pulled_from_other_workspaces() {
+        let slot = sample_slot(1, "code");
+        let mut clients = vec![
+            sample_client("old", "Code", ""),
+            sample_client("foreign", "Code", ""),
+            sample_client("other", "chat", ""),
+            sample_client("ours", "Code", ""),
+        ];
+        let ws = WorkspaceContext::from_basic(Default::default());
+        let known = HashSet::from(["old".into()]);
+        clients[1].workspace.id = 3;
+        clients[3].workspace.id = 4;
+        clients[3].pid = 99;
+        assert!(select_new_client(&slot, &ws, &known, &clients, |_| false).is_none());
+        assert_eq!(
+            select_new_client(&slot, &ws, &known, &clients, |pid| pid == 99)
+                .unwrap()
+                .address,
+            "ours"
+        );
+    }
+
+    #[test]
+    fn single_instance_fallback_requires_unique_matching_class() {
+        let ws = WorkspaceContext::from_basic(Default::default());
+        let mut slot = sample_slot(1, "xdg-terminal-exec");
+        let mut clients = vec![
+            sample_client("a", "chat", ""),
+            sample_client("b", "com.mitchellh.ghostty", ""),
+        ];
+        let known = HashSet::new();
+        assert_eq!(
+            select_new_client(&slot, &ws, &known, &clients, |_| false)
+                .unwrap()
+                .address,
+            "b"
+        );
+        clients.push(sample_client("c", "kitty", ""));
+        assert!(select_new_client(&slot, &ws, &known, &clients, |_| false).is_none());
+        slot.match_class = Some("KITTY".into());
+        assert_eq!(
+            select_new_client(&slot, &ws, &known, &clients, |_| true)
+                .unwrap()
+                .address,
+            "c"
+        );
     }
 }

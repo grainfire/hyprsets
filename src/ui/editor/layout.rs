@@ -4,21 +4,45 @@ use crate::config::{LayoutNode, SplitDirection, SplitNode, WindowSlot, Workset};
 
 use super::{RATIO_MAX, RATIO_MIN, Side};
 
-pub(super) fn ensure_layout(ws: Workset) -> LayoutNode {
-    if let Some(layout) = ws.layout.clone() {
-        layout
-    } else {
-        let cmd = ws.commands.first().cloned().unwrap_or_default();
-        LayoutNode::Leaf(WindowSlot {
-            slot_id: 1,
-            command: cmd,
+pub(super) fn ensure_layout(ws: &Workset, index: usize) -> (LayoutNode, bool) {
+    let (layout, commands) = match ws.workspaces.get(index) {
+        Some(e) => (&e.layout, &e.commands),
+        None => (&ws.layout, &ws.commands),
+    };
+    match layout {
+        Some(root) => (root.clone(), false),
+        None => (
+            command_preview(commands, 1, SplitDirection::Horizontal),
+            true,
+        ),
+    }
+}
+
+// A balanced preview keeps sequential commands in launch order without
+// turning them into a tiled launch until the user edits the geometry or delay.
+fn command_preview(commands: &[String], first: u32, direction: SplitDirection) -> LayoutNode {
+    if commands.len() <= 1 {
+        return LayoutNode::Leaf(WindowSlot {
+            slot_id: first,
+            command: commands.first().cloned().unwrap_or_default(),
             cwd: None,
             env: Default::default(),
             wait_after_ms: None,
             group: Vec::new(),
             match_class: None,
-        })
+        });
     }
+    let mid = commands.len().div_ceil(2);
+    let next = match direction {
+        SplitDirection::Horizontal => SplitDirection::Vertical,
+        SplitDirection::Vertical => SplitDirection::Horizontal,
+    };
+    LayoutNode::Split(SplitNode {
+        direction,
+        ratio: 1.0,
+        left: Box::new(command_preview(&commands[..mid], first, next)),
+        right: Box::new(command_preview(&commands[mid..], first + mid as u32, next)),
+    })
 }
 
 pub(super) fn split_area(area: Rect, dir: SplitDirection, ratio: f32) -> (Rect, Rect) {

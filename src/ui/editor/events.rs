@@ -59,6 +59,8 @@ impl EditorApp {
     fn handle_key_normal(&mut self, key: KeyEvent) -> Result<Option<EditorExit>> {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => return self.exit_saved(),
+            KeyCode::Char('[') => self.switch_workspace(-1),
+            KeyCode::Char(']') => self.switch_workspace(1),
             KeyCode::Char('l') => self.move_tab(1),
             KeyCode::Char('k') => self.move_tab(-1),
             KeyCode::Char('j') => self.move_tab(1),
@@ -118,6 +120,9 @@ impl EditorApp {
                     };
                     slot.command = buffer.trim().to_string();
                     slot.wait_after_ms = parsed_wait;
+                    if parsed_wait.is_some() {
+                        self.sequential = false;
+                    }
                 }
                 self.mark_changed();
                 self.mode = Mode::Normal;
@@ -219,14 +224,18 @@ impl EditorApp {
                 self.workset.id = new_id.to_string();
                 self.workset.name = form.name.trim().to_string();
                 let workspace = form.workspace.trim();
-                self.workset.workspace = if workspace.is_empty() {
+                let target = match self.workset.workspaces.get_mut(self.workspace_index) {
+                    Some(entry) => &mut entry.workspace,
+                    None => &mut self.workset.workspace,
+                };
+                *target = if workspace.is_empty() {
                     None
                 } else {
                     Some(workspace.to_string())
                 };
                 self.workset.desc = form.desc.trim().to_string();
                 self.selected_tab_id = form.selected_tab.clone();
-                self.mark_changed();
+                self.autosave();
                 self.mode = Mode::Normal;
             }
             KeyCode::Backspace => match form.focus {
@@ -458,6 +467,7 @@ impl EditorApp {
         if let Some((_, old, new)) = set_ratio(&mut self.root, &active.path, new_ratio)
             && (old - new).abs() > 0.0001
         {
+            self.sequential = false;
             self.mark_changed();
         }
 

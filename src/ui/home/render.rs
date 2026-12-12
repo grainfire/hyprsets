@@ -615,21 +615,24 @@ impl HomeApp {
             .title("Close existing windows?")
             .borders(Borders::ALL)
             .style(Style::default().bg(Color::Reset).fg(Color::Reset));
-        let popup_area = centered_rect(70, 40, area);
+        let popup_area = centered_rect(85, 60, area);
         let inner = block.inner(popup_area);
         let lines = vec![
-            Line::from(format!("Workset: {}", state.workset_name)),
             Line::from(format!(
-                "Workspace '{}' has {} window(s).",
-                state.workspace_name, state.window_count
+                "Close {} window(s) for {}?",
+                state.plan.count(),
+                state.workset_name
             )),
-            Line::from("Close all of them before launching this workset?"),
-            Line::from(" "),
             Line::from("[y Close & launch]   [k Keep & launch]   [n Cancel]"),
+            Line::from(" "),
+            Line::from(format!("Workspaces (window count)  {}", state.plan.summary)),
         ];
         f.render_widget(Clear, popup_area);
         f.render_widget(block, popup_area);
-        f.render_widget(Paragraph::new(Text::from(lines)), inner);
+        f.render_widget(
+            Paragraph::new(Text::from(lines)).wrap(ratatui::widgets::Wrap { trim: true }),
+            inner,
+        );
     }
 
     fn render_tab_new_modal(&self, f: &mut Frame, area: Rect, form: &TabForm) {

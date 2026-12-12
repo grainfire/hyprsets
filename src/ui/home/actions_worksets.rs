@@ -20,21 +20,21 @@ impl HomeApp {
     }
 
     pub(super) fn begin_run(&mut self, ws: Workset) -> Result<Option<super::HomeExit>> {
-        let status = workspace_cleanup_status(Some(&ws))?;
+        let status = workspace_cleanup_status(&ws)?;
         let id = ws.id.clone();
         let name = ws.name.clone();
-        if status.closable_windows == 0 {
+        if status.count() == 0 {
             return Ok(Some(super::HomeExit::Run {
                 id,
-                clean_policy: CleanPolicy::Prompt,
+                clean_policy: CleanPolicy::Keep,
+                approved: None,
             }));
         }
 
         self.mode = super::Mode::ConfirmRun(super::ConfirmRunState {
             id,
             workset_name: name,
-            workspace_name: status.workspace_name,
-            window_count: status.closable_windows,
+            plan: status,
         });
         Ok(None)
     }

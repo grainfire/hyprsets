@@ -168,6 +168,8 @@ struct EditorApp {
     workset: Workset,
     saved_id: String,
     root: LayoutNode,
+    workspace_index: usize,
+    sequential: bool,
     selected_path: Vec<Side>,
     message: Option<String>,
     mode: Mode,
@@ -183,7 +185,7 @@ struct EditorApp {
 
 impl EditorApp {
     fn new(workset: Workset, config_path: PathBuf) -> Self {
-        let root = ensure_layout(workset.clone());
+        let (root, sequential) = ensure_layout(&workset, 0);
         let selected_path = first_leaf_path(&root).unwrap_or_default();
         let saved_id = workset.id.clone();
         let (tab_options, selected_tab_id) = load_tab_state(&config_path, &workset.id);
@@ -191,6 +193,8 @@ impl EditorApp {
             workset,
             saved_id,
             root,
+            workspace_index: 0,
+            sequential,
             selected_path,
             message: None,
             mode: Mode::Normal,

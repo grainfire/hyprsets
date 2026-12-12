@@ -79,10 +79,22 @@ struct ActiveWorkspaceState {
     initial_clients: usize,
 }
 
-#[derive(Clone, Debug)]
-pub struct WorkspaceCleanupStatus {
-    pub workspace_name: String,
-    pub closable_windows: usize,
+#[derive(Clone, Debug, Default)]
+pub struct CleanupPlan {
+    pub summary: String,
+    // A newly opened or relocated window must never inherit confirmation.
+    windows: HashSet<(String, i32, i32)>,
+}
+
+impl CleanupPlan {
+    pub fn count(&self) -> usize {
+        self.windows.len()
+    }
+
+    fn contains(&self, client: &Client) -> bool {
+        self.windows
+            .contains(&(client.address.clone(), client.pid, client.workspace.id))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -99,7 +111,7 @@ pub(crate) enum WorkspaceTargetKind {
 
 impl WorkspaceContext {
     pub(crate) fn from_basic(workspace: WorkspaceBasic) -> Self {
-        let is_special = workspace.id <= 0 || workspace.name.starts_with("special");
+        let is_special = workspace.name == "special" || workspace.name.starts_with("special:");
         Self {
             workspace,
             is_special,
@@ -300,13 +312,9 @@ fn workspace_override_from_option(raw: Option<&str>) -> Option<WorkspaceTarget> 
         .map(WorkspaceTarget::from_raw)
 }
 
-fn workspace_override(ws: &Workset) -> Option<WorkspaceTarget> {
-    workspace_override_from_option(ws.workspace.as_deref())
-}
-
 fn capture_original_focus() -> Option<OriginalFocus> {
     let monitor_name = hyprctl::active_monitor().ok().map(|m| m.name);
-    let (ctx, _) = resolve_active_workspace(false).ok()?;
+    let ctx = resolve_active_workspace(false).ok()?;
     Some(OriginalFocus {
         monitor_name,
         workspace: WorkspaceTarget::from_context(&ctx),
@@ -364,8 +372,7 @@ fn apply_monitor_target(spec: &str, target: &WorkspaceTarget, verbose: bool) {
     }
 }
 
-fn resolve_active_workspace(verbose: bool) -> Result<(WorkspaceContext, Vec<Client>)> {
-    let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
+fn resolve_active_workspace(verbose: bool) -> Result<WorkspaceContext> {
     let active_client = hyprctl::active_client().context("failed to get active window")?;
     if let Some(focused) = active_client {
         let ctx = WorkspaceContext::from_basic(focused.workspace);
@@ -375,7 +382,7 @@ fn resolve_active_workspace(verbose: bool) -> Result<(WorkspaceContext, Vec<Clie
                 ctx.label()
             );
         }
-        return Ok((ctx, clients));
+        return Ok(ctx);
     }
 
     let monitor =
@@ -390,18 +397,18 @@ fn resolve_active_workspace(verbose: bool) -> Result<(WorkspaceContext, Vec<Clie
                 special_ctx.label()
             );
         }
-        return Ok((special_ctx, clients));
+        return Ok(special_ctx);
     }
 
     let ctx = WorkspaceContext::from_basic(monitor.active_workspace.clone());
     if verbose {
         println!(" active workspace: {}", ctx.label());
     }
-    Ok((ctx, clients))
+    Ok(ctx)
 }
 
 fn ensure_target_active(target: &WorkspaceTarget, verbose: bool) -> Result<WorkspaceContext> {
-    let (current_ctx, _) = resolve_active_workspace(false)?;
+    let current_ctx = resolve_active_workspace(false)?;
     if target.matches(&current_ctx) {
         if verbose {
             println!(" workspace override already active: {}", target.label());
@@ -419,39 +426,37 @@ fn ensure_target_active(target: &WorkspaceTarget, verbose: bool) -> Result<Works
 }
 
 pub(crate) fn ensure_workspace_focus(target: &WorkspaceTarget, verbose: bool) -> Result<()> {
-    let (current_ctx, _) = resolve_active_workspace(false)?;
+    let current_ctx = resolve_active_workspace(false)?;
     if target.matches(&current_ctx) {
         return Ok(());
     }
     ensure_target_active(target, verbose).map(|_| ())
 }
 
-fn resolve_entry_workspace(
-    entry: &EffectiveWorkspace,
-    opts: RunOptions,
-    did_switch_focus: &mut bool,
-) -> Result<(WorkspaceTarget, WorkspaceContext)> {
-    if let Some(target) = workspace_override_from_option(entry.workspace.as_deref()) {
-        let needs_focus = !opts.silent || entry.layout.is_some() || target.is_special();
-        if needs_focus {
-            let ctx = ensure_target_active(&target, opts.verbose)?;
-            *did_switch_focus = true;
-            return Ok((target, ctx));
-        }
-        let ctx = target.context();
-        return Ok((target, ctx));
-    }
-
-    let (ctx, _) = resolve_active_workspace(opts.verbose)?;
-    let target = WorkspaceTarget::from_context(&ctx);
-    Ok((target, ctx))
+// Resolve implicit destinations before any earlier entry changes focus.
+fn launch_targets(entries: &[EffectiveWorkspace]) -> Result<Vec<WorkspaceTarget>> {
+    let mut active = None;
+    entries
+        .iter()
+        .map(|entry| {
+            if let Some(target) = workspace_override_from_option(entry.workspace.as_deref()) {
+                return Ok(target);
+            }
+            if active.is_none() {
+                active = Some(WorkspaceTarget::from_context(&resolve_active_workspace(
+                    false,
+                )?));
+            }
+            Ok(active.as_ref().unwrap().clone())
+        })
+        .collect()
 }
 
 fn wait_for_target_workspace(target: &WorkspaceTarget, verbose: bool) -> Result<WorkspaceContext> {
     let expected = target.context();
     let deadline = Instant::now() + WORKSPACE_SWITCH_TIMEOUT;
     loop {
-        let (ctx, _) = resolve_active_workspace(false)?;
+        let ctx = resolve_active_workspace(false)?;
         if ctx.matches(&expected.workspace) {
             if verbose {
                 println!(" active workspace is now {}", target.label());
@@ -469,7 +474,7 @@ fn wait_for_target_workspace(target: &WorkspaceTarget, verbose: bool) -> Result<
     }
 }
 
-pub fn run_workset(ws: &Workset, opts: RunOptions) -> Result<()> {
+pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan>) -> Result<()> {
     let _launch_lock = acquire_launch_lock(opts.verbose)?;
     let effective_opts = RunOptions {
         verbose: opts.verbose,
@@ -486,29 +491,46 @@ pub fn run_workset(ws: &Workset, opts: RunOptions) -> Result<()> {
 
     let mut did_switch_focus = false;
     let entries = effective_workspaces(ws);
+    let targets = launch_targets(&entries)?;
+    let cleanup = if opts.clean_policy == CleanPolicy::Keep {
+        CleanupPlan::default()
+    } else {
+        let mut plan = plan_cleanup(
+            &entries,
+            &targets,
+            effective_opts.reuse,
+            &hyprctl::clients()?,
+        )?;
+        if let Some(approved) = approved {
+            plan.windows.retain(|key| approved.windows.contains(key));
+        }
+        plan
+    };
     let mut global_claimed: HashSet<String> = HashSet::new();
 
     let run_result = (|| -> Result<()> {
-        for entry in &entries {
-            let (workspace_target, workspace_ctx) =
-                resolve_entry_workspace(entry, effective_opts, &mut did_switch_focus)?;
+        for (entry, workspace_target) in entries.iter().zip(targets) {
+            let workspace_ctx = if !effective_opts.silent
+                || entry.layout.is_some()
+                || workspace_target.is_special()
+            {
+                let ctx = ensure_target_active(&workspace_target, effective_opts.verbose)?;
+                did_switch_focus = true;
+                ctx
+            } else {
+                workspace_target.context()
+            };
 
             if let Some(mon_spec) = entry.monitor.as_deref() {
                 apply_monitor_target(mon_spec, &workspace_target, effective_opts.verbose);
             }
 
-            let preserve_addrs = if effective_opts.reuse {
-                let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
-                collect_reusable_addresses(entry, &clients, &global_claimed)
-            } else {
-                HashSet::new()
-            };
-
             match clean_workspace(
                 &workspace_ctx,
                 effective_opts.verbose,
                 effective_opts.clean_policy,
-                &preserve_addrs,
+                &cleanup,
+                &global_claimed,
             )
             .context("failed to clean target workspace before launch")?
             {
@@ -563,33 +585,64 @@ pub fn run_workset(ws: &Workset, opts: RunOptions) -> Result<()> {
     run_result
 }
 
-pub fn workspace_cleanup_status(target: Option<&Workset>) -> Result<WorkspaceCleanupStatus> {
-    let empty_preserve = HashSet::new();
-    let state = if let Some(ws) = target {
-        if let Some(target_workspace) = workspace_override(ws) {
-            let context = target_workspace.context();
-            let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
-            collect_workspace_state_with_clients(context, clients, false, &empty_preserve)?
-        } else {
-            collect_active_workspace_state(false, &empty_preserve)?
-        }
-    } else {
-        collect_active_workspace_state(false, &empty_preserve)?
-    };
+pub fn workspace_cleanup_status(ws: &Workset) -> Result<CleanupPlan> {
+    let entries = effective_workspaces(ws);
+    plan_cleanup(
+        &entries,
+        &launch_targets(&entries)?,
+        ws.reuse,
+        &hyprctl::clients()?,
+    )
+}
 
-    Ok(WorkspaceCleanupStatus {
-        workspace_name: state.context.workspace.name.clone(),
-        closable_windows: state.candidates.len(),
-    })
+fn plan_cleanup(
+    entries: &[EffectiveWorkspace],
+    targets: &[WorkspaceTarget],
+    reuse: bool,
+    clients: &[Client],
+) -> Result<CleanupPlan> {
+    let mut reserved = HashSet::new();
+    if reuse {
+        for entry in entries {
+            collect_reusable_addresses(entry, clients, &mut reserved);
+        }
+    }
+    let ancestors = collect_ancestor_pids()?;
+    let mut plan = CleanupPlan::default();
+    let mut labels = Vec::new();
+    for target in targets {
+        let context = target.context();
+        let before = plan.count();
+        for client in clients {
+            if context.matches(&client.workspace)
+                && !ancestors.contains(&client.pid)
+                && client.pid != std::process::id() as i32
+                && !reserved.contains(&client.address)
+            {
+                plan.windows
+                    .insert((client.address.clone(), client.pid, client.workspace.id));
+            }
+        }
+        let count = plan.count() - before;
+        if count > 0 {
+            labels.push(format!("{} ({count})", target.hypr_rule_spec()));
+        }
+    }
+    plan.summary = labels.join(", ");
+    Ok(plan)
 }
 
 fn clean_workspace(
     target_context: &WorkspaceContext,
     verbose: bool,
     clean_policy: CleanPolicy,
-    preserve_addrs: &HashSet<String>,
+    plan: &CleanupPlan,
+    claimed: &HashSet<String>,
 ) -> Result<WorkspaceCleanAction> {
-    let state = collect_workspace_state(target_context.clone(), verbose, preserve_addrs)?;
+    if plan.count() == 0 {
+        return Ok(WorkspaceCleanAction::Proceed);
+    }
+    let state = collect_workspace_state(target_context.clone(), plan, claimed)?;
     let label = state.context.label();
 
     if state.candidates.is_empty() {
@@ -665,52 +718,18 @@ fn clean_workspace(
 
 fn collect_workspace_state(
     context: WorkspaceContext,
-    verbose: bool,
-    preserve_addrs: &HashSet<String>,
+    plan: &CleanupPlan,
+    claimed: &HashSet<String>,
 ) -> Result<ActiveWorkspaceState> {
-    let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
-    collect_workspace_state_with_clients(context, clients, verbose, preserve_addrs)
-}
-
-fn collect_active_workspace_state(
-    verbose: bool,
-    preserve_addrs: &HashSet<String>,
-) -> Result<ActiveWorkspaceState> {
-    let (context, clients) =
-        resolve_active_workspace(verbose).context("failed to resolve active workspace context")?;
-    collect_workspace_state_with_clients(context, clients, verbose, preserve_addrs)
-}
-
-fn collect_workspace_state_with_clients(
-    context: WorkspaceContext,
-    clients: Vec<Client>,
-    verbose: bool,
-    preserve_addrs: &HashSet<String>,
-) -> Result<ActiveWorkspaceState> {
-    let self_pid = std::process::id() as i32;
-    let ancestors = collect_ancestor_pids()?;
-
+    let clients = hyprctl::clients()?;
     let mut candidates = Vec::new();
     let matching_clients = clients
         .iter()
         .filter(|c| context.matches(&c.workspace))
         .count();
-    for c in clients
-        .iter()
-        .filter(|c| context.matches(&c.workspace) && c.pid != self_pid)
-    {
-        if ancestors.contains(&c.pid) {
-            if verbose {
-                println!(" skipping self/parent window: {} ({})", c.class, c.pid);
-            }
-            continue;
-        }
-        if preserve_addrs.contains(&c.address) {
-            if verbose {
-                println!(" preserving reusable window: {} ({})", c.class, c.address);
-            }
-            continue;
-        }
+    for c in clients.iter().filter(|c| {
+        context.matches(&c.workspace) && plan.contains(c) && !claimed.contains(&c.address)
+    }) {
         candidates.push(CloseCandidate {
             address: c.address.clone(),
             class: c.class.clone(),
@@ -849,7 +868,8 @@ mod tests {
             reuse: false,
             silent: false,
         };
-        let target = workspace_override(&ws).expect("should parse override");
+        let target =
+            workspace_override_from_option(ws.workspace.as_deref()).expect("should parse override");
         assert!(matches!(target.kind, WorkspaceTargetKind::Special(Some(ref n)) if n == "test"));
     }
 
@@ -992,5 +1012,60 @@ mod tests {
         );
         assert_eq!(entries[1].monitor.as_deref(), Some("eDP-1"));
         assert_eq!(entries[1].cwd, Some(PathBuf::from("/entry")));
+    }
+
+    #[test]
+    fn cleanup_counts_only_unique_targets_and_reserves_later_matches() {
+        let ws: Workset = toml::from_str(
+            r#"
+            id="dev"
+            name="Dev"
+            desc=""
+            workspace="9"
+            [[workspaces]]
+            workspace="1"
+            commands=["editor"]
+            [[workspaces]]
+            workspace="name:docs"
+            commands=["browser"]
+            [[workspaces]]
+            workspace="1"
+            commands=["mail"]
+        "#,
+        )
+        .unwrap();
+        let entries = effective_workspaces(&ws);
+        let targets = launch_targets(&entries).unwrap();
+        let make = |name: &str, id, label: &str| Client {
+            address: name.into(),
+            class: name.into(),
+            pid: i32::MAX,
+            workspace: ctx(id, label).workspace,
+            ..Default::default()
+        };
+        let clients = [
+            make("browser", 1, "1"),
+            make("extra", 1, "1"),
+            make("docs", -1337, "docs"),
+            make("ignored", 9, "9"),
+            Client {
+                pid: std::process::id() as i32,
+                ..make("self", 1, "1")
+            },
+        ];
+        let plan = plan_cleanup(&entries, &targets, true, &clients).unwrap();
+        assert_eq!(plan.summary, "1 (1), name:docs (1)");
+        assert_eq!(plan.count(), 2);
+        assert!(!plan.contains(&clients[0]));
+        assert!(plan.contains(&clients[1]));
+        assert!(plan.contains(&clients[2]));
+        assert!(!plan.contains(&make("new", 1, "1")));
+        assert!(!plan.contains(&make("extra", 2, "2")));
+        assert_eq!(
+            plan_cleanup(&entries, &targets, false, &clients)
+                .unwrap()
+                .count(),
+            3
+        );
     }
 }

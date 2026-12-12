@@ -18,7 +18,7 @@ use crate::{
 
 const GAP_TOLERANCE: i32 = 40;
 
-const BROWSERS: &[&str] = &[
+pub(crate) const BROWSERS: &[&str] = &[
     "chromium",
     "google-chrome",
     "brave-browser",
@@ -894,7 +894,7 @@ pub(crate) fn resolve_client_command_with_proc(
     })
 }
 
-fn is_terminal_class(lcls: &str) -> bool {
+pub(crate) fn is_terminal_class(lcls: &str) -> bool {
     TERMINALS.contains(&lcls)
 }
 

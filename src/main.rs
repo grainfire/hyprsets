@@ -190,7 +190,11 @@ fn run_interactive(mut app_cfg: AppConfig, config_path: &Path, verbose: bool) ->
         let initial_selection = last_selected_id.take();
         match run_home(app_cfg.clone(), config_path, initial_selection)? {
             HomeExit::Quit => return Ok(()),
-            HomeExit::Run { id, clean_policy } => {
+            HomeExit::Run {
+                id,
+                clean_policy,
+                approved,
+            } => {
                 let cfg = AppConfig::load_or_init(config_path)?;
                 let opts = RunOptions {
                     verbose,
@@ -198,7 +202,7 @@ fn run_interactive(mut app_cfg: AppConfig, config_path: &Path, verbose: bool) ->
                     reuse: false,
                     silent: false,
                 };
-                return run_workset(&cfg, &id, opts);
+                return run_workset_launch(find_workset(&cfg, &id)?, opts, approved.as_ref());
             }
             HomeExit::Edit(id) => {
                 last_selected_id = Some(id.clone());
@@ -221,7 +225,7 @@ fn clean_policy_from_flags(clean: bool, keep: bool) -> CleanPolicy {
 
 fn run_workset(cfg: &AppConfig, id: &str, opts: RunOptions) -> Result<()> {
     let ws = find_workset(cfg, id)?;
-    run_workset_launch(ws, opts)
+    run_workset_launch(ws, opts, None)
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

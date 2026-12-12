@@ -34,6 +34,7 @@ impl HomeApp {
                     Ok(Some(HomeExit::Run {
                         id: state.id,
                         clean_policy: CleanPolicy::Clean,
+                        approved: Some(state.plan),
                     }))
                 }
                 KeyCode::Char('k') | KeyCode::Char('K') => {
@@ -41,6 +42,7 @@ impl HomeApp {
                     Ok(Some(HomeExit::Run {
                         id: state.id,
                         clean_policy: CleanPolicy::Keep,
+                        approved: None,
                     }))
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
@@ -806,8 +808,7 @@ mod tests {
             app.mode = Mode::ConfirmRun(ConfirmRunState {
                 id: "ws-dev".into(),
                 workset_name: "Dev".into(),
-                workspace_name: "2".into(),
-                window_count: 3,
+                plan: Default::default(),
             });
             app
         };
@@ -818,7 +819,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             res_clean,
-            Some(HomeExit::Run { ref id, clean_policy: CleanPolicy::Clean }) if id == "ws-dev"
+            Some(HomeExit::Run { ref id, clean_policy: CleanPolicy::Clean,approved:Some(_) }) if id == "ws-dev"
         ));
         assert!(matches!(app_clean.mode, Mode::Normal));
 
@@ -828,7 +829,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             res_keep,
-            Some(HomeExit::Run { ref id, clean_policy: CleanPolicy::Keep }) if id == "ws-dev"
+            Some(HomeExit::Run { ref id, clean_policy: CleanPolicy::Keep,approved:None }) if id == "ws-dev"
         ));
         assert!(matches!(app_keep.mode, Mode::Normal));
 

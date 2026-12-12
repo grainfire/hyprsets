@@ -128,23 +128,41 @@ impl EditorApp {
         };
     }
 
+    pub(super) fn switch_workspace(&mut self, delta: isize) {
+        let count = self.workset.workspaces.len();
+        if count < 2 {
+            return;
+        }
+        self.workspace_index =
+            (self.workspace_index as isize + delta).rem_euclid(count as isize) as usize;
+        (self.root, self.sequential) = super::ensure_layout(&self.workset, self.workspace_index);
+        self.selected_path = super::first_leaf_path(&self.root).unwrap_or_default();
+        self.leaf_paths.clear();
+        self.active_drag = None;
+        self.hover_split = None;
+        self.last_click = None;
+        self.message = None;
+    }
+
     pub(super) fn start_edit_workset(&mut self) {
+        let workspace = self
+            .workset
+            .workspaces
+            .get(self.workspace_index)
+            .map_or(&self.workset.workspace, |e| &e.workspace)
+            .clone()
+            .unwrap_or_default();
         self.mode = Mode::EditWorkset {
             form: WorksetForm {
                 id: self.workset.id.clone(),
                 name: self.workset.name.clone(),
-                workspace: self.workset.workspace.clone().unwrap_or_default(),
+                cursor_workspace: workspace.len(),
+                workspace,
                 desc: self.workset.desc.clone(),
                 selected_tab: self.selected_tab_id.clone(),
                 focus: super::DialogField::Name,
                 cursor_id: self.workset.id.len(),
                 cursor_name: self.workset.name.len(),
-                cursor_workspace: self
-                    .workset
-                    .workspace
-                    .as_ref()
-                    .map(|s| s.len())
-                    .unwrap_or(0),
                 cursor_desc: self.workset.desc.len(),
             },
         };
@@ -181,6 +199,7 @@ impl EditorApp {
         let path = self.selected_path.clone();
         let replaced = replace_leaf_with_split(&mut self.root, &path, direction, next_id);
         if replaced {
+            self.sequential = false;
             self.mark_changed();
         }
     }
@@ -189,6 +208,7 @@ impl EditorApp {
         if let Some((_, old, new)) = adjust_ratio(&mut self.root, &self.selected_path, delta)
             && (old - new).abs() > 0.0001
         {
+            self.sequential = false;
             self.mark_changed();
         }
     }
@@ -241,12 +261,17 @@ impl EditorApp {
     pub(super) fn commit_workset(&mut self) {
         let mut commands = Vec::new();
         collect_commands(&self.root, &mut commands);
-        self.workset.commands = commands;
-        self.workset.layout = Some(self.root.clone());
+        let layout = (!self.sequential).then(|| self.root.clone());
+        if let Some(entry) = self.workset.workspaces.get_mut(self.workspace_index) {
+            entry.commands = commands;
+            entry.layout = layout;
+        } else {
+            self.workset.commands = commands;
+            self.workset.layout = layout;
+        }
     }
 
     pub(super) fn save_current(&mut self) -> Result<()> {
-        self.commit_workset();
         persist_workset(
             &self.workset,
             &self.saved_id,
@@ -264,6 +289,7 @@ impl EditorApp {
     }
 
     pub(super) fn mark_changed(&mut self) {
+        self.commit_workset();
         self.autosave();
     }
 }

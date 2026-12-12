@@ -3,7 +3,9 @@ mod actions_workspace;
 mod lock;
 mod util;
 
-pub use actions_workspace::{CleanPolicy, RunOptions, run_workset, workspace_cleanup_status};
+pub use actions_workspace::{
+    CleanPolicy, CleanupPlan, RunOptions, run_workset, workspace_cleanup_status,
+};
 
 pub(crate) use actions_workspace::{
     WorkspaceContext, WorkspaceTarget, WorkspaceTargetKind, collect_ancestor_pids,

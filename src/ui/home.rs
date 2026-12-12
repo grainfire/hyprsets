@@ -36,6 +36,7 @@ pub enum HomeExit {
     Run {
         id: String,
         clean_policy: CleanPolicy,
+        approved: Option<crate::run::CleanupPlan>,
     },
     Edit(String),
 }
@@ -204,8 +205,7 @@ enum TabFormField {
 struct ConfirmRunState {
     id: String,
     workset_name: String,
-    workspace_name: String,
-    window_count: usize,
+    plan: crate::run::CleanupPlan,
 }
 
 #[derive(Debug, Clone)]
