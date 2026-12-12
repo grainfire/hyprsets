@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-12
+### Added
+- Capture live workspaces from the home screen or with `hyprsets capture`. List worksets with `hyprsets list` or `hyprsets list --json`.
+- Launch worksets across multiple workspaces and monitors, group windows in tabs, reuse open windows, and restore focus after silent launches.
+- Switch between workspaces in the layout editor with `[` and `]`. Choose whether to keep or close existing windows from the launch prompt or with `--keep` and `--clean`.
+
+### Changed
+- Use Hyprland's Lua dispatchers through `hyprctl` and apply the configured split direction when opening panes.
+
+### Fixed
+- Count cleanup candidates across all target workspaces, protect windows reserved for reuse, and limit TUI cleanup to confirmed windows.
+- Verify launch identity before moving newly opened windows between workspaces.
+- Preserve sequential commands when editing and save layout changes to the selected workspace.
+- Save configuration and UI state atomically.
+
 ## [0.3.3] - 2025-12-19
 ### Fixed
 - Preserve workset order within a tab when editing or reassigning worksets.
