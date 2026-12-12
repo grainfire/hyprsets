@@ -6,18 +6,25 @@ All notable changes to this project will be documented in this file.
 
 ## [0.4.0] - 2026-12-12
 ### Added
-- Capture live workspaces from the home screen or with `hyprsets capture`. List worksets with `hyprsets list` or `hyprsets list --json`.
-- Launch worksets across multiple workspaces and monitors, group windows in tabs, reuse open windows, and restore focus after silent launches.
-- Switch between workspaces in the layout editor with `[` and `]`. Choose whether to keep or close existing windows from the launch prompt or with `--keep` and `--clean`.
+- Press `s` on the home screen or run `hyprsets capture <id>` to save a live layout, including split ratios, tab groups, and monitor assignments. Use `--all-workspaces` to capture all nonempty normal workspaces or `--dry-run` to preview the TOML.
+- Run `hyprsets list` to see workspace targets, monitors, slot counts, and tabs. Use `--json` for scripts.
+- Assign workspaces to monitors and group several applications in one tiled slot. Press `[` or `]` in the editor to switch between workspaces.
+- Use `--reuse` to move matching windows into a workset and `--silent` to restore focus after launch.
+- Choose `k` to keep existing windows, `y` to close them, or `n` to cancel. The CLI accepts `--keep` and `--clean`.
 
 ### Changed
-- Use Hyprland's Lua dispatchers through `hyprctl` and apply the configured split direction when opening panes.
+- HyprSets now uses `hyprctl` directly for JSON queries and Lua dispatches. It requires Hyprland 0.55+ with `hyprctl eval` support. Building from source requires Rust 1.88+.
+- The default pause between layout slots dropped from 1 second to 150 ms. Set `wait_after_ms` for slower applications. Sequential commands still run 1 second apart.
+- Non-interactive launches keep existing windows unless you pass `--clean`.
+- The desktop launcher uses `xdg-terminal-exec` with the Omarchy floating terminal app ID.
 
 ### Fixed
-- Count cleanup candidates across all target workspaces, protect windows reserved for reuse, and limit TUI cleanup to confirmed windows.
-- Verify launch identity before moving newly opened windows between workspaces.
-- Preserve sequential commands when editing and save layout changes to the selected workspace.
-- Save configuration and UI state atomically.
+- The cleanup prompt counts windows across all target workspaces and excludes windows reserved for reuse. Only confirmed windows can be closed.
+- HyprSets checks launch identity before moving new windows between workspaces. For apps that open windows through an existing process, it accepts a unique class match on the target workspace. Update `match_class` if an application changes its window class.
+- Editing a sequential workset preserves its commands and launch order. Layout and workspace target edits apply to the selected workspace.
+- Tiled launches respect the configured split direction and ratio.
+- The TUI follows terminal colors so selections remain readable on light and dark backgrounds.
+- Configuration and UI state saves are atomic. HyprSets validates environment variable names and exports values for the entire compound command.
 
 ## [0.3.3] - 2025-12-19
 ### Fixed
