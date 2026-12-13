@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    io::{ErrorKind, Write},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -156,6 +158,18 @@ impl AppConfig {
     pub fn save(&self, path: &Path) -> Result<()> {
         self.ensure_parent(path)?;
         let serialized = toml::to_string_pretty(self).context("failed to serialize config")?;
+        match fs::read(path) {
+            Ok(previous) if previous == serialized.as_bytes() => return Ok(()),
+            Ok(previous) if !previous.is_empty() => {
+                backup_config(path, &previous)
+                    .with_context(|| format!("failed to back up {}", path.display()))?;
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to read {}", path.display()));
+            }
+        }
         write_atomic(path, &serialized)
             .with_context(|| format!("failed to write config file: {}", path.display()))
     }
@@ -272,7 +286,35 @@ pub fn default_config_path() -> PathBuf {
     home.join(".config").join("hyprsets").join("hyprsets.toml")
 }
 
-pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+const BACKUP_COUNT: usize = 5;
+
+fn backup_path(path: &Path, index: usize) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".bak.{index}"));
+    name.into()
+}
+
+fn backup_config(path: &Path, previous: &[u8]) -> Result<()> {
+    let backup = |index| backup_path(path, index);
+    for index in 1..=BACKUP_COUNT {
+        let dest = backup(index);
+        match dest.symlink_metadata() {
+            Ok(meta) if !meta.is_file() => bail!("invalid backup path {}", dest.display()),
+            Err(err) if err.kind() != ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
+        }
+    }
+    for index in (1..BACKUP_COUNT).rev() {
+        match fs::rename(backup(index), backup(index + 1)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    write_atomic(&backup(1), previous)
+}
+
+pub(crate) fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let file_name = path
         .file_name()
@@ -280,8 +322,17 @@ pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<()> {
         .unwrap_or("hyprsets");
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp_path, contents)
-        .with_context(|| format!("failed to write temp file: {}", tmp_path.display()))?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)
+        .with_context(|| format!("failed to create temp file: {}", tmp_path.display()))?;
+    if let Err(err) = file.write_all(contents.as_ref()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("failed to write temp file: {}", tmp_path.display()));
+    }
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err).with_context(|| {
@@ -298,6 +349,20 @@ pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_failure_preserves_the_original_config() {
+        let dir =
+            std::env::temp_dir().join(format!("hyprsets-backup-test-{}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("custom.toml");
+        let original = "# keep this comment\nworkset = []\n";
+        fs::write(&path, original).unwrap();
+        fs::create_dir(backup_path(&path, 1)).unwrap();
+        assert!(AppConfig::default_template().save(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn app_config_save_is_atomic_and_cleans_up_temp_files() {
@@ -317,12 +382,34 @@ mod tests {
         let reloaded = AppConfig::load_or_init(&path).expect("second reload should succeed");
         assert_eq!(reloaded.worksets[0].name, "Updated Name");
 
-        let entries: Vec<_> = fs::read_dir(&dir)
+        let mut entries: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries, vec!["hyprsets.toml"]);
+        entries.sort();
+        assert_eq!(entries, vec!["hyprsets.toml", "hyprsets.toml.bak.1"]);
+        let backup = backup_path(&path, 1);
+        assert_eq!(
+            fs::read_to_string(&backup).unwrap(),
+            toml::to_string_pretty(&cfg).unwrap()
+        );
+        updated.save(&path).unwrap();
+        assert!(!backup_path(&path, 2).exists());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&backup).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        for n in 0..7 {
+            updated.worksets[0].name = format!("Revision {n}");
+            updated.save(&path).unwrap();
+        }
+        for n in 1..=5 {
+            let saved = AppConfig::read_only(&backup_path(&path, n)).unwrap();
+            assert_eq!(saved.worksets[0].name, format!("Revision {}", 6 - n));
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 6);
 
         let _ = fs::remove_dir_all(&dir);
     }

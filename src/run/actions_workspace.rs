@@ -60,23 +60,9 @@ enum WorkspaceCleanAction {
 }
 
 #[derive(Clone, Debug)]
-struct CloseCandidate {
-    address: String,
-    class: String,
-    title: String,
-}
-
-#[derive(Clone, Debug)]
 pub(crate) struct WorkspaceContext {
     pub workspace: WorkspaceBasic,
     pub is_special: bool,
-}
-
-#[derive(Clone, Debug)]
-struct ActiveWorkspaceState {
-    context: WorkspaceContext,
-    candidates: Vec<CloseCandidate>,
-    initial_clients: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -477,6 +463,18 @@ fn wait_for_target_workspace(target: &WorkspaceTarget, verbose: bool) -> Result<
 }
 
 pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan>) -> Result<()> {
+    let entries = effective_workspaces(ws);
+    if opts.clean_policy == CleanPolicy::Clean
+        || (opts.clean_policy == CleanPolicy::Prompt && io::stdin().is_terminal())
+    {
+        let errors = super::inspect::workset_errors(ws, &entries);
+        if !errors.is_empty() {
+            bail!(
+                "cleanup cancelled before launch\n  - {}",
+                errors.join("\n  - ")
+            );
+        }
+    }
     let _launch_lock = acquire_launch_lock(opts.verbose)?;
     let effective_opts = RunOptions {
         verbose: opts.verbose,
@@ -492,7 +490,6 @@ pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan
     };
 
     let mut did_switch_focus = false;
-    let entries = effective_workspaces(ws);
     let targets = launch_targets(&entries)?;
     let cleanup = if opts.clean_policy == CleanPolicy::Keep {
         CleanupPlan::default()
@@ -644,10 +641,17 @@ fn clean_workspace(
     if plan.count() == 0 {
         return Ok(WorkspaceCleanAction::Proceed);
     }
-    let state = collect_workspace_state(target_context.clone(), plan, claimed)?;
-    let label = state.context.label();
+    let candidates: Vec<_> = hyprctl::clients()?
+        .into_iter()
+        .filter(|c| {
+            target_context.matches(&c.workspace)
+                && plan.contains(c)
+                && !claimed.contains(&c.address)
+        })
+        .collect();
+    let label = target_context.label();
 
-    if state.candidates.is_empty() {
+    if candidates.is_empty() {
         if verbose {
             println!("closing skipped: {} had no windows", label);
         }
@@ -659,7 +663,7 @@ fn clean_workspace(
             if verbose {
                 println!(
                     "closing skipped (--keep): keeping {} window(s) on {}",
-                    state.candidates.len(),
+                    candidates.len(),
                     label
                 );
             }
@@ -676,7 +680,7 @@ fn clean_workspace(
             println!(
                 "{} has {} window(s). Close all before launching the workset? [y/N]",
                 label,
-                state.candidates.len()
+                candidates.len()
             );
             print!("> ");
             io::stdout().flush().context("failed to flush stdout")?;
@@ -692,9 +696,8 @@ fn clean_workspace(
         }
     }
 
-    let expected_remaining = state.initial_clients.saturating_sub(state.candidates.len());
-    let mut closed = 0usize;
-    for c in state.candidates {
+    let mut pending = HashSet::new();
+    for c in candidates {
         if verbose {
             println!(
                 " closing: {} ({})",
@@ -708,73 +711,43 @@ fn clean_workspace(
         }
         hyprctl::close_window(&c.address)
             .with_context(|| format!("failed to close window {}", c.address))?;
-        closed += 1;
+        pending.insert((c.address, c.pid));
     }
-    if closed > 0 {
-        wait_for_clients_at_most(&state.context, expected_remaining, verbose)
-            .with_context(|| format!("failed to wait for windows to close on {}", label))?;
-    }
+    let closed = pending.len();
+    wait_for_closed_windows(pending, &label, verbose)
+        .with_context(|| format!("failed to wait for windows to close on {}", label))?;
     println!("closed {closed} window(s) on {} before launch", label);
     Ok(WorkspaceCleanAction::Proceed)
 }
 
-fn collect_workspace_state(
-    context: WorkspaceContext,
-    plan: &CleanupPlan,
-    claimed: &HashSet<String>,
-) -> Result<ActiveWorkspaceState> {
-    let clients = hyprctl::clients()?;
-    let mut candidates = Vec::new();
-    let matching_clients = clients
-        .iter()
-        .filter(|c| context.matches(&c.workspace))
-        .count();
-    for c in clients.iter().filter(|c| {
-        context.matches(&c.workspace) && plan.contains(c) && !claimed.contains(&c.address)
-    }) {
-        candidates.push(CloseCandidate {
-            address: c.address.clone(),
-            class: c.class.clone(),
-            title: c.title.clone(),
-        });
-    }
-
-    Ok(ActiveWorkspaceState {
-        context,
-        candidates,
-        initial_clients: matching_clients,
-    })
-}
-
-fn wait_for_clients_at_most(workspace: &WorkspaceContext, max: usize, verbose: bool) -> Result<()> {
+fn wait_for_closed_windows(
+    mut pending: HashSet<(String, i32)>,
+    label: &str,
+    verbose: bool,
+) -> Result<()> {
     let deadline = Instant::now() + WINDOW_APPEAR_TIMEOUT;
     let mut first_log = true;
-    let label = workspace.label();
     loop {
         let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
-        let count = clients
-            .iter()
-            .filter(|c| workspace.matches(&c.workspace))
-            .count();
-        if count <= max {
-            if verbose {
-                println!(" {}: clients drained ({}/{})", label, count, max);
-            }
+        // Follow the original windows even if they move. Ignore replacements.
+        pending.retain(|(address, pid)| {
+            clients
+                .iter()
+                .any(|c| c.address == *address && c.pid == *pid)
+        });
+        if pending.is_empty() {
             return Ok(());
         }
         if Instant::now() >= deadline {
             bail!(
-                "{}: timed out after {:?} waiting for clients to close ({}/{})",
-                label,
-                WINDOW_APPEAR_TIMEOUT,
-                count,
-                max
+                "{label}: timed out after {WINDOW_APPEAR_TIMEOUT:?} waiting for {} window(s) to close",
+                pending.len()
             );
         }
         if verbose && first_log {
             println!(
-                " waiting for windows to close... {}: {}/{}",
-                label, count, max
+                " waiting for {} window(s) to close on {label}",
+                pending.len()
             );
             first_log = false;
         }

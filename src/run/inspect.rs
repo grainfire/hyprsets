@@ -66,7 +66,7 @@ pub fn validate(cfg: &AppConfig) -> Result<()> {
     Ok(())
 }
 
-fn workset_errors(ws: &Workset, entries: &[EffectiveWorkspace]) -> Vec<String> {
+pub(super) fn workset_errors(ws: &Workset, entries: &[EffectiveWorkspace]) -> Vec<String> {
     let mut errors = Vec::new();
     if ws.id.trim().is_empty() || ws.name.trim().is_empty() {
         errors.push(format!(

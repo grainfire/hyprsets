@@ -362,6 +362,48 @@ mod tests {
     }
 
     #[test]
+    fn dragging_a_split_saves_once_on_release() {
+        use super::super::{EditorApp, SplitHit, UiMeta};
+        use crossterm::event::{KeyModifiers, MouseButton::Left, MouseEvent, MouseEventKind::*};
+        use ratatui::layout::Rect;
+        let path = temp_config_path("drag");
+        let mut ws = sample_workset("drag");
+        ws.commands = vec!["one".into(), "two".into()];
+        let mut app = EditorApp::new(ws, path.clone());
+        let original = fs::read(&path).unwrap();
+        let mut ui = UiMeta::default();
+        ui.split_hits.push(SplitHit {
+            boundary: Rect::new(10, 0, 1, 10),
+            area: Rect::new(0, 0, 20, 10),
+            path: vec![super::super::Side::Left],
+            direction: SplitDirection::Horizontal,
+        });
+        let mouse = |kind, column| MouseEvent {
+            kind,
+            column,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(mouse(Down(Left), 10), &ui).unwrap();
+        for x in 11..16 {
+            app.handle_mouse(mouse(Drag(Left), x), &ui).unwrap();
+        }
+        assert_eq!(fs::read(&path).unwrap(), original);
+        app.handle_mouse(mouse(Up(Left), 15), &ui).unwrap();
+        assert_eq!(
+            fs::read(path.with_file_name("config.toml.bak.1")).unwrap(),
+            original
+        );
+        assert!(!path.with_file_name("config.toml.bak.2").exists());
+        let saved = AppConfig::read_only(&path).unwrap();
+        assert!(matches!(
+            saved.worksets.last().unwrap().layout,
+            Some(LayoutNode::Split(_))
+        ));
+        cleanup(&path);
+    }
+
+    #[test]
     fn switching_workspaces_edits_only_selected_entry() {
         use crate::config::WorkspaceEntry;
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};

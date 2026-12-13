@@ -79,11 +79,12 @@ Config path: `~/.config/hyprsets/hyprsets.toml` by default (override with `-c, -
 - `hyprsets validate` — check the saved config without contacting Hyprland. Returns a nonzero exit code for invalid TOML, duplicate IDs, broken tab references, invalid layouts, missing directories, malformed environment keys, and missing commands. Checks literal executables against the effective working directory and `PATH`. It does not evaluate shell expressions or verify running window classes.
 - `hyprsets run <id> [--clean | --keep] [--reuse] [--silent] [--dry-run]` — run a workset without the TUI:
   - `--dry-run` previews the selected workset using read-only Hyprland queries. It shows workspace and monitor targets, cleanup candidates, reuse, moves, grouped tabs, and launch commands. A missing `match_class` match can mean the app is closed or its class changed. Without a live session, the preview marks cleanup and reuse as unknown.
+  - Before closing windows, HyprSets checks the selected workset across all its workspaces using the same static checks as `validate`. Cleanup waits for the selected windows by address and process ID.
   - `--clean`: close existing windows on the target workspace(s) without prompting (preserves reusable matches when `--reuse` is active).
   - `--keep`: leave existing windows open without prompting (also the safe default when stdin is non-interactive).
   - `--reuse`: reuse matching already-open windows instead of launching duplicates.
   - `--silent`: launch in the background via workspace launch rules and restore your original monitor/workspace focus afterward.
-- `hyprsets capture <id> [--name <NAME>] [--desc <DESC>] [--workspace <WS> | --all-workspaces] [--tab <TAB_ID>] [--force] [--include-self] [--dry-run]` — snapshot a live workspace (or all non-empty normal workspaces with `--all-workspaces`) as a workset:
+- `hyprsets capture <id> [--name <NAME>] [--desc <DESC>] [--workspace <WS> | --all-workspaces] [--tab <TAB_ID>] [--force] [--include-self] [--dry-run]` — snapshot a live workspace (or all non-empty numbered and named workspaces except special workspaces with `--all-workspaces`) as a workset:
   - Infers the recursive tiled split tree, ratios, monitor, and native Hyprland tab groups (`group = [...]`).
   - Resolves launch commands for Omarchy web apps (`omarchy-launch-webapp`), browsers (`omarchy-launch-browser`), `.desktop` entries, and plain terminals with working directories (`cwd`).
   - Automatically excludes `hyprsets` itself and its parent terminal unless `--include-self` is passed; `--dry-run` prints generated TOML to stdout without touching your config file.
@@ -176,6 +177,8 @@ The home and editor shortcut bars wrap onto extra rows as the terminal narrows. 
 - Last selected tab is saved atomically to `~/.config/hyprsets/state.toml`.
 
 ## Configuration
+Before replacing a changed config, HyprSets keeps up to five previous copies beside it. The newest is `hyprsets.toml.bak.1` and the oldest is `hyprsets.toml.bak.5`. For a custom config, these suffixes follow its filename. To restore a copy, close the editor and copy the backup over the config. Backups may contain private environment values and are saved with owner-only permissions. A split drag saves once on release. Idle sessions and tab selection do not rotate backups.
+
 HyprSets writes a starter config automatically if missing. Minimal single-workspace example:
 ```toml
 version = 1

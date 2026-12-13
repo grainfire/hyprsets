@@ -194,3 +194,105 @@ commands=["echo test"]
             .contains("reuse unknown")
     );
 }
+
+#[test]
+fn clean_rejects_invalid_later_workspace_before_any_dispatch() {
+    let dir = Sandbox::new();
+    dir.executable("hyprctl", "#!/bin/sh\n: > called");
+    dir.write(
+        "sets.toml",
+        r#"
+[[workset]]
+id="demo"
+name="Demo"
+desc=""
+[[workset.workspaces]]
+workspace="1"
+commands=["true"]
+[[workset.workspaces]]
+workspace="2"
+[workset.workspaces.layout]
+type="leaf"
+slot_id=1
+command="true"
+group=["missing-app"]
+"#,
+    );
+    let out = dir.run(&["run", "demo", "--clean", "--silent"]);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(!out.status.success());
+    assert!(
+        err.contains("entry 2") && err.contains("missing-app"),
+        "{err}"
+    );
+    assert!(!dir.0.join("called").exists());
+}
+
+#[test]
+fn clean_waits_for_original_window_and_ignores_replacement() {
+    let dir = Sandbox::new();
+    dir.write(
+        "sets.toml",
+        r#"
+[[workset]]
+id="demo"
+name="Demo"
+desc=""
+workspace="1"
+commands=["true"]
+"#,
+    );
+    dir.executable(
+        "hyprctl",
+        r#"#!/bin/sh
+case "$*" in
+"monitors -j") echo '[]' ;;
+"clients -j")
+    if [ ! -f closing ]; then
+        echo '[{"address":"0xa","pid":9999999,"workspace":{"id":1}}]'
+    elif [ ! -f moved ]; then
+        : > moved
+        echo '[{"address":"0xa","pid":9999999,"workspace":{"id":2}}]'
+    else
+        : > replaced
+        echo '[{"address":"0xa","pid":9999998,"workspace":{"id":1}}]'
+    fi ;;
+eval*window.close*0xa*) : > closing; echo ok ;;
+eval*exec_cmd*) test -f replaced && echo ok ;;
+*) exit 1 ;;
+esac
+"#,
+    );
+    let out = dir.run(&["run", "demo", "--clean", "--silent"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(dir.0.join("replaced").exists());
+}
+
+#[test]
+fn capture_all_includes_named_workspaces_and_excludes_specials() {
+    let dir = Sandbox::new();
+    dir.executable(
+        "hyprctl",
+        r#"#!/bin/sh
+case "$*" in
+"monitors -j") echo '[{"id":1,"name":"DP-1"}]' ;;
+"clients -j") echo '[
+{"address":"0xa","monitor":1,"class":"chromium","workspace":{"id":-1337,"name":"work"}},
+{"address":"0xb","monitor":1,"class":"chromium","workspace":{"id":0,"name":"specialty"}},
+{"address":"0xc","monitor":1,"class":"chromium","workspace":{"id":-99,"name":"special:chat"}},
+{"address":"0xd","monitor":1,"class":"chromium","workspace":{"id":-98,"name":"special"}},
+{"address":"0xe","monitor":1,"class":"chromium","workspace":{"id":0,"name":""}}
+]' ;;
+*) exit 1 ;;
+esac
+"#,
+    );
+    let out = dir.run(&["capture", "demo", "--all-workspaces", "--dry-run"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("name:work") && text.contains("name:specialty"),
+        "{text}"
+    );
+    assert_eq!(text.matches("DP-1").count(), 2, "{text}");
+}

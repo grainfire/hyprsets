@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-13
+### Added
+- Keep the five most recent configuration backups beside the config file. Dragging a split saves once on release.
+
+### Fixed
+- Check all entries of the selected workset before closing any windows, including commands in grouped tabs.
+- Wait for the windows selected for cleanup by address and process ID, so unrelated windows can open or close during launch.
+- Include named workspaces in `capture --all-workspaces` even when their IDs are zero or negative. Special workspaces remain excluded.
+
 ## [0.4.2] - 2026-12-12
 ### Added
 - Run `hyprsets validate` to check the saved configuration and local commands offline.

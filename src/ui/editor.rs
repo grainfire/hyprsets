@@ -53,6 +53,7 @@ struct SplitHit {
 
 #[derive(Debug, Clone)]
 struct ActiveDrag {
+    changed: bool,
     path: Vec<Side>,
 }
 

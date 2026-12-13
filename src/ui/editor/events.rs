@@ -11,6 +11,7 @@ use super::{
 
 impl EditorApp {
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> Result<Option<EditorExit>> {
+        self.finish_drag();
         match self.mode.clone() {
             Mode::Normal => self.handle_key_normal(key),
             Mode::EditSlot {
@@ -401,6 +402,9 @@ impl EditorApp {
         if !matches!(self.mode, Mode::Normal) {
             return Ok(None);
         }
+        if !matches!(mouse.kind, MouseEventKind::Drag(MouseButton::Left)) {
+            self.finish_drag();
+        }
         match mouse.kind {
             MouseEventKind::Moved => {
                 let hit = hit_toolbar(mouse.column, mouse.row, ui);
@@ -439,7 +443,6 @@ impl EditorApp {
                 self.update_drag(mouse, ui);
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                self.active_drag = None;
                 self.hover_split = hit_split(mouse.column, mouse.row, ui).map(|h| h.path);
             }
             _ => {}
@@ -447,13 +450,22 @@ impl EditorApp {
         Ok(None)
     }
 
+    fn finish_drag(&mut self) {
+        if self.active_drag.take().is_some_and(|drag| drag.changed) {
+            self.mark_changed();
+        }
+    }
+
     fn start_drag(&mut self, hit: super::SplitHit) {
-        self.active_drag = Some(ActiveDrag { path: hit.path });
+        self.active_drag = Some(ActiveDrag {
+            path: hit.path,
+            changed: false,
+        });
         self.message = Some("Drag to adjust split ratio".into());
     }
 
     fn update_drag(&mut self, mouse: MouseEvent, ui: &UiMeta) {
-        let Some(active) = &self.active_drag else {
+        let Some(active) = &mut self.active_drag else {
             return;
         };
         let Some(hit) = ui.split_hits.iter().find(|h| h.path == active.path) else {
@@ -468,7 +480,7 @@ impl EditorApp {
             && (old - new).abs() > 0.0001
         {
             self.sequential = false;
-            self.mark_changed();
+            active.changed = true;
         }
 
         // Update hover state after ratio adjustment

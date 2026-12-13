@@ -481,16 +481,8 @@ fn resolve_capture_target(
 }
 
 fn is_normal_workspace(ws: &WorkspaceBasic) -> bool {
-    if ws.name.starts_with("special") {
-        return false;
-    }
-    if ws.id <= 0 && ws.name.trim().is_empty() {
-        return false;
-    }
-    if ws.id <= 0 {
-        return false;
-    }
-    true
+    let name = ws.name.trim();
+    (ws.id > 0 || !name.is_empty()) && name != "special" && !name.starts_with("special:")
 }
 
 fn filter_capturable_client(
