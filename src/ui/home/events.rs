@@ -12,7 +12,11 @@ use super::{
 
 impl HomeApp {
     pub(super) fn handle_key(&mut self, key: KeyEvent, ui: &UiMeta) -> Result<Option<HomeExit>> {
+        if self.handle_tool_key(key.code, ui) {
+            return Ok(None);
+        }
         match self.mode.clone() {
+            Mode::Search(_) | Mode::Report(_) | Mode::Settings(_) | Mode::Preview => unreachable!(),
             Mode::Normal => self.handle_key_normal(key, ui),
             Mode::ConfirmDelete { idx } => {
                 match key.code {
@@ -79,6 +83,10 @@ impl HomeApp {
         self.reset_numeric_input_if_stale();
 
         match key.code {
+            KeyCode::Char('[' | ']') if ui.side_by_side && !self.preview.hidden => {
+                self.step_preview(key.code == KeyCode::Char(']'))
+            }
+            KeyCode::Char(ch @ ('/' | 'p' | 'r' | '?' | 'V' | 'E')) => self.open_tool(ch, ui),
             KeyCode::Char('q') | KeyCode::Esc => return Ok(Some(HomeExit::Quit)),
             KeyCode::Enter => {
                 return self.begin_run_selected();
@@ -471,10 +479,28 @@ impl HomeApp {
         mouse: MouseEvent,
         ui: &UiMeta,
     ) -> Result<Option<HomeExit>> {
+        if matches!(self.mode, Mode::Report(_) | Mode::Search(_)) {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    self.handle_tool_key(KeyCode::Up, ui);
+                }
+                MouseEventKind::ScrollDown => {
+                    self.handle_tool_key(KeyCode::Down, ui);
+                }
+                _ => {}
+            }
+            return Ok(None);
+        }
         if !matches!(self.mode, Mode::Normal) {
             return Ok(None);
         }
 
+        if mouse.column >= ui.list_width
+            && mouse.row >= ui.data_start_y.saturating_sub(1)
+            && mouse.row < ui.data_start_y.saturating_add(ui.visible_rows as u16)
+        {
+            return Ok(None);
+        }
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 self.move_selection(-1, ui.visible_rows);
@@ -486,7 +512,9 @@ impl HomeApp {
                 let tab_hit = self.hit_tab(mouse.column, mouse.row, ui);
                 self.hover_tab = tab_hit;
 
-                if let Some(idx) = self.row_from_y(mouse.row, ui) {
+                if let Some(idx) = self.row_from_y(mouse.row, ui)
+                    && self.table_state.selected() != Some(idx)
+                {
                     self.select_index(idx, ui.visible_rows);
                 }
                 let hit = self.hit_toolbar(mouse.column, mouse.row, ui);
@@ -516,7 +544,7 @@ impl HomeApp {
                     });
                 } else if let Some(action) = self.hit_toolbar(mouse.column, mouse.row, ui) {
                     self.hover_toolbar = Some(action);
-                    return self.trigger_toolbar(action, ui.visible_rows);
+                    return self.trigger_toolbar(action, ui);
                 } else {
                     self.hover_toolbar = None;
                 }
@@ -526,12 +554,15 @@ impl HomeApp {
         Ok(None)
     }
 
-    fn trigger_toolbar(
-        &mut self,
-        action: ToolbarAction,
-        visible_rows: usize,
-    ) -> Result<Option<HomeExit>> {
+    fn trigger_toolbar(&mut self, action: ToolbarAction, ui: &UiMeta) -> Result<Option<HomeExit>> {
+        let visible_rows = ui.visible_rows;
         match action {
+            ToolbarAction::Search => self.open_tool('/', ui),
+            ToolbarAction::Preview => self.open_tool('p', ui),
+            ToolbarAction::DryRun => self.open_tool('r', ui),
+            ToolbarAction::Help => self.open_tool('?', ui),
+            ToolbarAction::Validate => self.open_tool('V', ui),
+            ToolbarAction::Settings => self.open_tool('E', ui),
             ToolbarAction::Run => {
                 return self.begin_run_selected();
             }
@@ -624,6 +655,7 @@ mod tests {
             state: AppState::default(),
             table_state: TableState::default(),
             scroll: 0,
+            preview: Default::default(),
             mode: Mode::CaptureDialog(dialog),
             message: None,
             last_click: None,
@@ -842,5 +874,169 @@ mod tests {
             assert!(matches!(app_cancel.mode, Mode::Normal));
             assert_eq!(app_cancel.message.as_deref(), Some("Launch cancelled"));
         }
+    }
+    fn home_fixture() -> HomeApp {
+        let mut meeting = sample_workset("meet");
+        meeting.name = "Meeting".into();
+        meeting.commands = vec!["true".into()];
+        let mut mail = sample_workset("inbox");
+        mail.name = "Email".into();
+        mail.desc = "Outlook".into();
+        mail.commands = vec!["true".into()];
+        let mut app =
+            test_app_with_capture_dialog(vec![meeting, mail], vec![], default_capture_dialog());
+        app.tabs = app.build_tabs().0;
+        app.mode = Mode::Normal;
+        app.table_state.select(Some(0));
+        app
+    }
+
+    fn screen(app: &mut HomeApp, width: u16, height: u16) -> (UiMeta, String) {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        let mut meta = UiMeta::default();
+        let frame = terminal.draw(|f| meta = app.draw(f)).unwrap();
+        let text = frame
+            .buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        (meta, text)
+    }
+
+    #[test]
+    fn fuzzy_search_jumps_without_launching_and_escape_preserves_selection() {
+        let mut app = home_fixture();
+        let (ui, _) = screen(&mut app, 40, 12);
+        for ch in "/EML".chars() {
+            assert!(
+                app.handle_key(key(KeyCode::Char(ch)), &ui)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let (_, text) = screen(&mut app, 40, 12);
+        assert!(text.contains("Email") && !text.contains("Meeting"));
+        assert!(app.handle_key(key(KeyCode::Enter), &ui).unwrap().is_none());
+        assert_eq!(app.current_id().as_deref(), Some("inbox"));
+        for ch in "/mtg".chars() {
+            app.handle_key(key(KeyCode::Char(ch)), &ui).unwrap();
+        }
+        app.handle_key(key(KeyCode::Esc), &ui).unwrap();
+        assert_eq!(app.current_id().as_deref(), Some("inbox"));
+        for ch in "/zzzz".chars() {
+            app.handle_key(key(KeyCode::Char(ch)), &ui).unwrap();
+        }
+        app.handle_key(key(KeyCode::Enter), &ui).unwrap();
+        assert!(screen(&mut app, 40, 12).1.contains("No matches"));
+    }
+
+    #[test]
+    fn preview_resizes_cycles_and_ignores_clicks_over_the_layout() {
+        use crate::config::WorkspaceEntry;
+        let mut app = home_fixture();
+        app.cfg.worksets[0].workspaces = vec![
+            WorkspaceEntry {
+                workspace: Some("11".into()),
+                commands: vec!["one".into()],
+                ..Default::default()
+            },
+            WorkspaceEntry {
+                workspace: Some("name:desk".into()),
+                commands: vec!["two".into()],
+                ..Default::default()
+            },
+        ];
+        let (ui, text) = screen(&mut app, 110, 20);
+        assert!(text.contains("Workspace 11"));
+        for _ in 0..2 {
+            let click = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: ui.list_width + 1,
+                row: ui.data_start_y + 1,
+                modifiers: KeyModifiers::NONE,
+            };
+            assert!(app.handle_mouse(click, &ui).unwrap().is_none());
+        }
+        assert_eq!(app.current_id().as_deref(), Some("meet"));
+        app.handle_key(key(KeyCode::Char(']')), &ui).unwrap();
+        assert!(screen(&mut app, 110, 20).1.contains("Workspace name:desk"));
+        let (narrow, text) = screen(&mut app, 36, 12);
+        assert!(!text.contains("Workspace name:desk") && text.contains("[? Help]"));
+        app.handle_key(key(KeyCode::Char('p')), &narrow).unwrap();
+        assert!(screen(&mut app, 36, 12).1.contains("Workspace name:desk"));
+        app.handle_key(key(KeyCode::Esc), &narrow).unwrap();
+        app.handle_key(key(KeyCode::Char('p')), &ui).unwrap();
+        assert!(!screen(&mut app, 110, 20).1.contains("Workspace name:desk"));
+    }
+
+    #[test]
+    fn help_scrolls_to_last_line_and_survives_resize() {
+        let mut app = home_fixture();
+        app.open_tool('?', &UiMeta::default());
+        let (ui, text) = screen(&mut app, 32, 10);
+        assert!(text.contains("WORKSETS") && ui.max_scroll > 0);
+        app.handle_key(key(KeyCode::End), &ui).unwrap();
+        assert!(screen(&mut app, 32, 10).1.contains("Return home"));
+        let (wide, _) = screen(&mut app, 115, 40);
+        app.handle_key(key(KeyCode::Home), &wide).unwrap();
+        assert!(screen(&mut app, 115, 40).1.contains("WORKSETS"));
+    }
+
+    #[test]
+    fn validation_is_read_only_and_settings_save_only_on_enter() {
+        use crate::config::WorkspaceEntry;
+        use std::fs;
+        let mut app = home_fixture();
+        let dir = std::env::temp_dir().join(format!("hyprsets-tools-{}", rand::random::<u64>()));
+        app.config_path = dir.join("test.toml");
+        app.cfg.worksets[0].workspaces = vec![
+            WorkspaceEntry {
+                commands: vec!["true".into()],
+                ..Default::default()
+            };
+            2
+        ];
+        app.cfg.save(&app.config_path).unwrap();
+        let original = fs::read(&app.config_path).unwrap();
+        let ui = UiMeta::default();
+        app.open_tool('V', &ui);
+        assert!(screen(&mut app, 60, 14).1.contains("Valid configuration"));
+        app.handle_tool_key(KeyCode::Esc, &ui);
+        app.open_tool('E', &ui);
+        app.handle_tool_key(KeyCode::Char(' '), &ui);
+        app.handle_tool_key(KeyCode::Esc, &ui);
+        assert!(!app.cfg.worksets[0].reuse);
+        assert_eq!(fs::read(&app.config_path).unwrap(), original);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        app.open_tool('E', &ui);
+        for code in [
+            KeyCode::Char(' '),
+            KeyCode::Tab,
+            KeyCode::Char(' '),
+            KeyCode::Tab,
+            KeyCode::Right,
+        ] {
+            app.handle_tool_key(code, &ui);
+        }
+        for ch in "DP-2".chars() {
+            app.handle_tool_key(KeyCode::Char(ch), &ui);
+        }
+        app.handle_tool_key(KeyCode::Enter, &ui);
+        let saved = AppConfig::read_only(&app.config_path).unwrap();
+        assert!(saved.worksets[0].reuse && saved.worksets[0].silent);
+        assert_eq!(
+            saved.worksets[0].workspaces[1].monitor.as_deref(),
+            Some("DP-2")
+        );
+        assert!(saved.worksets[0].workspaces[0].monitor.is_none());
+        assert!(!saved.worksets[1].reuse);
+        app.open_tool('E', &ui);
+        fs::write(&app.config_path, &original).unwrap();
+        app.handle_tool_key(KeyCode::Enter, &ui);
+        assert!(screen(&mut app, 80, 16).1.contains("changed on disk"));
+        assert_eq!(fs::read(&app.config_path).unwrap(), original);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

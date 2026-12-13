@@ -147,7 +147,20 @@ commands = [ 'kitty --title "Notes" nvim ~/notes/quick.md' ]
 
 ### TUI shortcuts
 
-The home and editor shortcut bars wrap onto extra rows as the terminal narrows. Uppercase `K` and `J` mean Shift+K and Shift+J.
+The home and editor shortcut bars wrap onto extra rows as the terminal narrows. Small home screens keep the primary actions visible. Press `?` for the full keyboard reference. Uppercase `K` and `J` mean Shift+K and Shift+J.
+
+#### Home tools
+
+| Key | Action |
+| --- | --- |
+| `/` | Fuzzy search by name, ID or description in the current tab. Use ↑ and ↓ to choose, Enter to select, or Esc to cancel. Selecting a result leaves you on the home screen. |
+| `p` | Toggle the saved layout beside the list on terminals at least 100 columns wide and 15 rows tall. On smaller screens, open a full-screen preview. Use `[` and `]` to switch workspaces. |
+| `r` | Preview the selected launch, including cleanup candidates, matches, moves and commands. Reopen the report to refresh the snapshot. |
+| `V` | Validate the saved configuration and local commands. |
+| `E` | Edit launch settings. Use Tab to change fields, Space to toggle reuse or silent launch, and ← or → to select the workspace whose monitor you want to edit. A blank monitor inherits the workset default. Enter saves and Esc cancels. |
+| `?` | Show keyboard shortcuts. Scroll reports with ↑, ↓, Page Up, Page Down or the mouse wheel. Esc closes the report. |
+
+The layout preview reads the loaded workset. The dry run queries Hyprland on demand. The interface waits for input with no periodic refresh or background worker. During launch, the terminal shows workspace, command, slot and grouped tab progress.
 
 **Home:**
 - `Enter` run, `e` edit, `n` new, `s` capture (snapshot live workspace), `c` duplicate, `d` delete (with confirm), `Shift+J`/`Shift+K` reorder, `a` assign tab, `t` tab menu, `0–9` quick-select, `Left`/`Right`/`Tab`/`BackTab` switch tabs, `q`/`Esc` quit.

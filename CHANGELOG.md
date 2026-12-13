@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-13
+### Added
+- Search the current tab with `/`, preview the saved layout with `p`, and open keyboard help with `?`.
+- Press `r` for a read-only launch plan or `V` to validate the saved configuration.
+- Press `E` to configure window reuse, focus restoration and monitor targets.
+- Follow launch progress by workspace, command, layout slot and grouped tab.
+
+### Changed
+- The home screen adapts its columns and shortcuts to the terminal size. Wide terminals show the selected layout beside the list.
+- Skip redraws for mouse movement that leaves the selection and hover state unchanged. Release builds use size optimization and thin link-time optimization.
+
 ## [0.4.3] - 2026-12-13
 ### Added
 - Keep the five most recent configuration backups beside the config file. Dragging a split saves once on release.

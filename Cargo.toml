@@ -1,6 +1,6 @@
 [package]
 name = "hyprsets"
-version = "0.4.3"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.88"
 
@@ -15,3 +15,8 @@ toml = "0.8"
 unicode-width = "0.1"
 rand = "0.8"
 fs2 = "0.4"
+
+# Keep the interactive binary's resident footprint small.
+[profile.release]
+opt-level = "s"
+lto = "thin"

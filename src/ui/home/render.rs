@@ -15,23 +15,45 @@ use super::{
 
 const BUTTONS: &[(ToolbarAction, &str)] = &[
     (ToolbarAction::Run, "[Enter Run]"),
+    (ToolbarAction::Search, "[/ Find]"),
+    (ToolbarAction::Preview, "[p View]"),
+    (ToolbarAction::DryRun, "[r Dry run]"),
     (ToolbarAction::Edit, "[e Edit]"),
+    (ToolbarAction::Help, "[? Help]"),
+    (ToolbarAction::Quit, "[q Quit]"),
+    (ToolbarAction::Settings, "[E Setup]"),
+    (ToolbarAction::Validate, "[V Check]"),
     (ToolbarAction::New, "[n New]"),
     (ToolbarAction::Capture, "[s Capture]"),
     (ToolbarAction::Clone, "[c Copy]"),
-    (ToolbarAction::MoveUp, "[K Move up]"),
-    (ToolbarAction::MoveDown, "[J Move down]"),
-    (ToolbarAction::Delete, "[d Delete]"),
+    (ToolbarAction::MoveUp, "[K ↑]"),
+    (ToolbarAction::MoveDown, "[J ↓]"),
+    (ToolbarAction::Delete, "[d Del]"),
     (ToolbarAction::TabAssign, "[a Assign]"),
     (ToolbarAction::TabMenu, "[t Tabs]"),
-    (ToolbarAction::Quit, "[q Quit]"),
 ];
 
 impl HomeApp {
     pub(super) fn draw(&mut self, f: &mut Frame) -> UiMeta {
         let area = f.size();
+        let side_by_side = area.width >= 100 && area.height >= 15;
+        if matches!(self.mode, Mode::Preview) {
+            self.render_preview(f, area, true);
+            return UiMeta::default();
+        }
+        let buttons = if area.width < 30 || area.height < 10 {
+            &[
+                (ToolbarAction::Run, "[Enter]"),
+                (ToolbarAction::Help, "[? Help]"),
+                (ToolbarAction::Quit, "[q]"),
+            ]
+        } else if area.width < 60 || area.height < 14 {
+            &BUTTONS[..7]
+        } else {
+            BUTTONS
+        };
         let (toolbar_height, toolbar_hits) =
-            crate::ui::toolbar::draw(f, area, BUTTONS, self.hover_toolbar);
+            crate::ui::toolbar::draw(f, area, buttons, self.hover_toolbar);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -43,11 +65,16 @@ impl HomeApp {
             .split(area);
 
         let tab_area = chunks[0];
-        let list_area = chunks[1];
+        let mut list_area = chunks[1];
+        if side_by_side && !self.preview.hidden && self.current_tab_len() > 0 {
+            list_area.width = (u32::from(chunks[1].width) * 55 / 100) as u16;
+        }
         let status_area = chunks[2];
 
         let visible_rows = list_area.height.saturating_sub(2).max(1) as usize; // header + bottom border
         let mut ui_meta = UiMeta {
+            list_width: list_area.width,
+            side_by_side,
             visible_rows,
             toolbar_hits,
             data_start_y: list_area.y.saturating_add(1), // header row
@@ -56,6 +83,18 @@ impl HomeApp {
 
         ui_meta.tab_hits = self.render_tabs(f, tab_area, self.hover_tab);
         self.render_table(f, list_area, visible_rows);
+        if list_area.width < chunks[1].width {
+            self.render_preview(
+                f,
+                Rect::new(
+                    list_area.right(),
+                    list_area.y,
+                    chunks[1].width - list_area.width,
+                    list_area.height,
+                ),
+                false,
+            );
+        }
         self.render_status(f, status_area);
         ui_meta.visible_offset = self.scroll;
 
@@ -87,7 +126,10 @@ impl HomeApp {
             Mode::TabMenu(state) => {
                 self.render_tab_menu_modal(f, area, state);
             }
-            Mode::Normal => {}
+            Mode::Search(_) | Mode::Settings(_) | Mode::Report(_) => {
+                self.draw_tool(f, &mut ui_meta)
+            }
+            Mode::Normal | Mode::Preview => {}
         }
 
         ui_meta
@@ -221,44 +263,68 @@ impl HomeApp {
                     .take(visible_rows)
                     .filter_map(|(local_idx, global_idx)| {
                         self.cfg.worksets.get(*global_idx).map(|ws| {
-                            let workspace = ws
-                                .workspace
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|w| !w.is_empty())
-                                .unwrap_or("")
-                                .to_string();
-                            let tab_label = self
-                                .workset_tab_labels
-                                .get(&ws.id)
-                                .cloned()
-                                .unwrap_or_default();
-                            Row::new(vec![
+                            let target = if ws.workspaces.len() > 1 {
+                                format!("{} targets", ws.workspaces.len())
+                            } else {
+                                ws.workspaces
+                                    .first()
+                                    .map(|e| &e.workspace)
+                                    .unwrap_or(&ws.workspace)
+                                    .as_deref()
+                                    .filter(|v| !v.trim().is_empty())
+                                    .unwrap_or("active")
+                                    .to_owned()
+                            };
+                            let mut cells = vec![
                                 Cell::from(format!("{:>3}", local_idx + 1)),
-                                Cell::from(ws.name.clone()),
-                                Cell::from(ws.desc.clone()),
-                                Cell::from(tab_label),
-                                Cell::from(workspace),
-                            ])
+                                Cell::from(ws.name.as_str()),
+                            ];
+                            if area.width >= 34 {
+                                cells.push(Cell::from(target));
+                            }
+                            if area.width >= 52 {
+                                cells.push(Cell::from(ws.desc.as_str()));
+                            }
+                            if area.width >= 80 {
+                                cells.push(Cell::from(
+                                    self.workset_tab_labels
+                                        .get(&ws.id)
+                                        .map(String::as_str)
+                                        .unwrap_or(""),
+                                ));
+                            }
+                            Row::new(cells)
                         })
                     })
             })
             .collect();
 
-        let header = Row::new(vec!["No", "Name", "Description", "Tab", "Workspace"]).style(
+        let mut labels = vec!["  #", "Workset"];
+        let mut widths = vec![
+            Constraint::Length(3),
+            if area.width >= 52 {
+                Constraint::Length(17)
+            } else {
+                Constraint::Min(6)
+            },
+        ];
+        if area.width >= 34 {
+            labels.push("Workspace");
+            widths.push(Constraint::Length(if area.width >= 58 { 18 } else { 12 }));
+        }
+        if area.width >= 52 {
+            labels.push("Description");
+            widths.push(Constraint::Min(7));
+        }
+        if area.width >= 80 {
+            labels.push("Tab");
+            widths.push(Constraint::Length(12));
+        }
+        let header = Row::new(labels).style(
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         );
-
-        let widths = [
-            Constraint::Length(5),
-            Constraint::Length(20),
-            Constraint::Min(10),
-            Constraint::Length(14),
-            Constraint::Length(18),
-        ];
-
         let table = Table::new(rows, widths)
             .header(header)
             .block(Block::default().borders(Borders::LEFT | Borders::RIGHT | Borders::BOTTOM))
@@ -294,7 +360,7 @@ impl HomeApp {
             .unwrap_or("All");
         let msg_body = self.message.as_deref().unwrap_or("").to_string();
         let left = if msg_body.is_empty() {
-            format!("Tab: {tab_label}")
+            format!(" HyprSets  ·  {tab_label}")
         } else {
             format!("Tab: {tab_label} — {msg_body}")
         };

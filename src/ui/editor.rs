@@ -18,6 +18,7 @@ use crate::config::{LayoutNode, SplitDirection, Workset};
 mod actions;
 mod events;
 mod layout;
+pub(super) use layout::split_area;
 mod persistence;
 mod render;
 

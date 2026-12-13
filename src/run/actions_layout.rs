@@ -452,6 +452,7 @@ pub(crate) fn run_commands(
     }
 
     for (idx, cmd) in cmds.iter().enumerate() {
+        print!("[Command {}/{}] ", idx + 1, cmds.len());
         if opts.reuse {
             let slot = transient_slot(cmd);
             let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
@@ -545,6 +546,7 @@ fn run_layout_inner(
             }
             ensure_workspace_focus(state.workspace_target, state.opts.verbose)?;
 
+            print!("[Slot {}/{}] ", state.launched + 1, state.total_slots);
             let anchor = acquire_slot_window(slot, state, pending_ratio)?;
 
             if !slot.group.is_empty()
@@ -729,6 +731,7 @@ fn attach_group_tabs(
     }
 
     for (tab_idx, tab_cmd) in slot.group.iter().enumerate() {
+        print!("[Group tab {}/{}] ", tab_idx + 1, slot.group.len());
         let tab_slot = transient_slot(tab_cmd);
         if state.opts.reuse {
             let clients = hyprctl::clients().context("failed to list Hyprland clients")?;

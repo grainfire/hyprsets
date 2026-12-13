@@ -432,6 +432,7 @@ mod tests {
             state: AppState::default(),
             table_state: TableState::default(),
             scroll: 0,
+            preview: Default::default(),
             mode: Mode::Normal,
             message: None,
             last_click: None,

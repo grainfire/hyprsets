@@ -228,7 +228,25 @@ fn check_command(
     }
 }
 
+#[derive(Default)]
+pub struct Preview {
+    pub lines: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
 pub fn preview(ws: &Workset, opts: RunOptions) -> Result<()> {
+    let report = preview_report(ws, opts)?;
+    for warning in report.warnings {
+        eprintln!("{warning}");
+    }
+    for line in report.lines {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+pub fn preview_report(ws: &Workset, opts: RunOptions) -> Result<Preview> {
+    let mut report = Preview::default();
     let entries = effective_workspaces(ws);
     let reuse = opts.reuse || ws.reuse;
     let silent = opts.silent || ws.silent;
@@ -237,12 +255,12 @@ pub fn preview(ws: &Workset, opts: RunOptions) -> Result<()> {
         CleanPolicy::Prompt if io::stdin().is_terminal() => "ask before closing",
         _ => "keep",
     };
-    println!(
+    report.lines.push(format!(
         "Dry run — {} ({}) • cleanup: {action} • reuse: {reuse} • silent: {silent}",
         ws.name, ws.id
-    );
+    ));
     for warning in workset_errors(ws, &entries) {
-        eprintln!("warning: {warning}");
+        report.warnings.push(format!("warning: {warning}"));
     }
     let snapshot = hyprctl::clients()
         .and_then(|clients| launch_targets(&entries).map(|targets| (clients, targets)));
@@ -252,14 +270,19 @@ pub fn preview(ws: &Workset, opts: RunOptions) -> Result<()> {
             (clients, targets, Some(plan))
         }
         Err(err) => {
-            eprintln!(
+            report.warnings.push(format!(
                 "warning: live Hyprland state unavailable ({err}). Cleanup and reuse unknown."
-            );
+            ));
             (vec![], vec![], None)
         }
     };
     if let Some(plan) = &cleanup {
-        println!("Existing windows to {action}: {}", plan.count());
+        let summary = if action == "ask before closing" {
+            format!("Windows requiring confirmation: {}", plan.count())
+        } else {
+            format!("Existing windows to {action}: {}", plan.count())
+        };
+        report.lines.push(summary);
     }
     let monitors = if cleanup.is_some() && entries.iter().any(|e| e.monitor.is_some()) {
         hyprctl::monitors().ok()
@@ -277,16 +300,18 @@ pub fn preview(ws: &Workset, opts: RunOptions) -> Result<()> {
                 .filter(|w| !w.trim().is_empty())
                 .unwrap_or_else(|| "active".into())
         });
-        println!("Workspace {label}");
+        report.lines.push(format!("Workspace {label}"));
         if let Some(spec) = entry.monitor.as_deref().filter(|s| !s.trim().is_empty()) {
             match &monitors {
                 Some(ms) => match resolve_monitor_name(spec, ms) {
-                    Some(name) => println!("  Target monitor {name}"),
-                    None => {
-                        println!("  Warning: monitor '{spec}' unavailable, keeping current monitor")
-                    }
+                    Some(name) => report.lines.push(format!("  Target monitor {name}")),
+                    None => report.lines.push(format!(
+                        "  Warning: monitor '{spec}' unavailable, keeping current monitor"
+                    )),
                 },
-                None => println!("  Target monitor {spec} (unverified)"),
+                None => report
+                    .lines
+                    .push(format!("  Target monitor {spec} (unverified)")),
             }
         }
         if let (Some(plan), Some(t)) = (&cleanup, target) {
@@ -296,7 +321,10 @@ pub fn preview(ws: &Workset, opts: RunOptions) -> Result<()> {
                     && plan.contains(client)
                     && shown.insert(&client.address)
                 {
-                    println!("  Would {action} {} ({})", client.class, client.address);
+                    report.lines.push(format!(
+                        "  Would {action} {} ({})",
+                        client.class, client.address
+                    ));
                 }
             }
         }
@@ -318,10 +346,10 @@ pub fn preview(ws: &Workset, opts: RunOptions) -> Result<()> {
                 } else {
                     String::new()
                 };
-                println!(
+                report.lines.push(format!(
                     "  {kind} — would reuse {} ({}){movement}",
                     c.class, c.address
-                );
+                ));
             } else {
                 let verb = if reuse && cleanup.is_none() {
                     "may launch"
@@ -333,20 +361,24 @@ pub fn preview(ws: &Workset, opts: RunOptions) -> Result<()> {
                     .as_ref()
                     .map(|c| format!(" [match_class={c}]"))
                     .unwrap_or_default();
-                println!("  {kind} — {verb} {}{class}", slot.command);
+                report
+                    .lines
+                    .push(format!("  {kind} — {verb} {}{class}", slot.command));
                 if let Some(cwd) = slot.cwd.as_ref().or(entry.cwd.as_ref()) {
-                    println!("    Working directory {}", cwd.display());
+                    report
+                        .lines
+                        .push(format!("    Working directory {}", cwd.display()));
                 }
                 if let Some(class) = &slot.match_class
                     && cleanup.is_some()
                     && matched.is_none()
                 {
-                    println!(
+                    report.lines.push(format!(
                         "    No unclaimed window matches match_class '{class}'. Check the class if the app is open."
-                    );
+                    ));
                 }
             }
         });
     }
-    Ok(())
+    Ok(report)
 }

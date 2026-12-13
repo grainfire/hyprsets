@@ -45,7 +45,7 @@ fn command_preview(commands: &[String], first: u32, direction: SplitDirection) -
     })
 }
 
-pub(super) fn split_area(area: Rect, dir: SplitDirection, ratio: f32) -> (Rect, Rect) {
+pub(in crate::ui) fn split_area(area: Rect, dir: SplitDirection, ratio: f32) -> (Rect, Rect) {
     match dir {
         SplitDirection::Horizontal => {
             let total = area.width as f32;

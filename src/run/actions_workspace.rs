@@ -508,7 +508,13 @@ pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan
     let mut global_claimed: HashSet<String> = HashSet::new();
 
     let run_result = (|| -> Result<()> {
-        for (entry, workspace_target) in entries.iter().zip(targets) {
+        for (index, (entry, workspace_target)) in entries.iter().zip(targets).enumerate() {
+            println!(
+                "[Workspace {}/{}] {}",
+                index + 1,
+                entries.len(),
+                workspace_target.hypr_rule_spec()
+            );
             let workspace_ctx = if !effective_opts.silent
                 || entry.layout.is_some()
                 || workspace_target.is_special()
@@ -571,6 +577,7 @@ pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan
                 }
             }
         }
+        println!("Launch complete — {}", ws.name);
         Ok(())
     })();
 

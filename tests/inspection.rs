@@ -266,6 +266,13 @@ esac
     let out = dir.run(&["run", "demo", "--clean", "--silent"]);
     assert!(out.status.success(), "{out:?}");
     assert!(dir.0.join("replaced").exists());
+    let log = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        log.contains("[Workspace 1/1] 1")
+            && log.contains("[Command 1/1]")
+            && log.contains("Launch complete"),
+        "{log}"
+    );
 }
 
 #[test]

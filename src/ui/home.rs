@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result};
 use crossterm::{
     cursor::{Hide, Show},
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind},
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, MouseEventKind},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -25,8 +25,10 @@ mod actions_selection;
 mod actions_tabs;
 mod actions_worksets;
 mod events;
+mod preview;
 mod render;
 mod tabs;
+mod tools;
 
 const ALL_TAB_ID: &str = "all";
 
@@ -93,6 +95,7 @@ struct HomeApp {
     state: AppState,
     table_state: TableState,
     scroll: usize,
+    preview: preview::PreviewState,
     mode: Mode,
     message: Option<String>,
     last_click: Option<LastClick>,
@@ -107,6 +110,10 @@ struct HomeApp {
 
 #[derive(Debug, Clone)]
 enum Mode {
+    Search(tools::Search),
+    Report(tools::Report),
+    Settings(tools::Settings),
+    Preview,
     Normal,
     ConfirmDelete { idx: usize },
     ConfirmRun(ConfirmRunState),
@@ -216,6 +223,12 @@ struct LastClick {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolbarAction {
+    Search,
+    Preview,
+    DryRun,
+    Help,
+    Validate,
+    Settings,
     Run,
     Edit,
     New,
@@ -232,6 +245,10 @@ enum ToolbarAction {
 #[derive(Default, Debug, Clone)]
 struct UiMeta {
     data_start_y: u16,
+    list_width: u16,
+    side_by_side: bool,
+    page: usize,
+    max_scroll: usize,
     visible_rows: usize,
     visible_offset: usize,
     toolbar_hits: Vec<ButtonHit>,
@@ -300,6 +317,7 @@ impl HomeApp {
             state: AppState::default(),
             table_state: TableState::default(),
             scroll: 0,
+            preview: Default::default(),
             mode: Mode::Normal,
             message: None,
             last_click: None,
@@ -325,12 +343,15 @@ impl HomeApp {
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     ) -> Result<HomeExit> {
+        let mut ui_meta = UiMeta::default();
+        let mut redraw = true;
         loop {
-            let mut ui_meta = UiMeta::default();
-            terminal.draw(|f| {
-                ui_meta = self.draw(f);
-            })?;
-
+            if redraw {
+                terminal.draw(|f| {
+                    ui_meta = self.draw(f);
+                })?;
+            }
+            redraw = true;
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     if let Some(exit) = self.handle_key(key, &ui_meta)? {
@@ -338,12 +359,25 @@ impl HomeApp {
                     }
                 }
                 Event::Mouse(mouse) => {
+                    let before = (
+                        self.hover_tab,
+                        self.hover_toolbar,
+                        self.table_state.selected(),
+                    );
                     if let Some(exit) = self.handle_mouse(mouse, &ui_meta)? {
                         return Ok(exit);
                     }
+                    if mouse.kind == MouseEventKind::Moved {
+                        redraw = before
+                            != (
+                                self.hover_tab,
+                                self.hover_toolbar,
+                                self.table_state.selected(),
+                            );
+                    }
                 }
                 Event::Resize(_, _) => {}
-                _ => {}
+                _ => redraw = false,
             }
         }
     }
