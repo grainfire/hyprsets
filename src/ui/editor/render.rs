@@ -22,6 +22,7 @@ const BUTTONS: &[(ToolbarAction, &str)] = &[
     (ToolbarAction::RatioDown, "[- Ratio]"),
     (ToolbarAction::Delete, "[D Delete]"),
     (ToolbarAction::Swap, "[w Swap]"),
+    (ToolbarAction::Placement, "[f Placement]"),
     (ToolbarAction::EditCmd, "[Enter Command]"),
     (ToolbarAction::EditWorkset, "[e Workset]"),
     (ToolbarAction::Cancel, "[Esc Close]"),
@@ -61,7 +62,7 @@ impl EditorApp {
             );
         }
         if self.sequential {
-            detail.push_str("Sequential • split, resize or set a delay to convert to tiled");
+            detail.push_str("Sequential • split, resize, set placement or delay to create layout");
         }
         let header = Paragraph::new(vec![Line::from(header_spans), Line::from(detail)]);
         f.render_widget(header, chunks[0]);
@@ -93,6 +94,7 @@ impl EditorApp {
             Mode::ConfirmDelete { target: _, slot_id } => {
                 self.render_confirm_delete(f, area, *slot_id)
             }
+            Mode::Placement(form) => form.draw(f, area),
             Mode::Normal => {}
         }
 
@@ -131,7 +133,9 @@ impl EditorApp {
                 ));
                 let inner = block.inner(area);
                 f.render_widget(block, area);
-                let text = Paragraph::new(" ").alignment(Alignment::Center);
+                let text = Paragraph::new(slot.placement.to_string())
+                    .wrap(ratatui::widgets::Wrap { trim: true })
+                    .alignment(Alignment::Center);
                 f.render_widget(text, inner);
                 hits.push(super::LeafHit {
                     rect: area,
@@ -230,6 +234,7 @@ impl EditorApp {
         parent_split: Option<(SplitDirection, f32)>,
     ) {
         let mode_label = match self.mode {
+            Mode::Placement(_) => "Placement",
             Mode::Normal => "Normal",
             Mode::EditSlot { .. } => "Slot",
             Mode::EditWorkset { .. } => "Workset",

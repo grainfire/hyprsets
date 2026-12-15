@@ -23,6 +23,7 @@ pub(super) fn ensure_layout(ws: &Workset, index: usize) -> (LayoutNode, bool) {
 fn command_preview(commands: &[String], first: u32, direction: SplitDirection) -> LayoutNode {
     if commands.len() <= 1 {
         return LayoutNode::Leaf(WindowSlot {
+            placement: Default::default(),
             slot_id: first,
             command: commands.first().cloned().unwrap_or_default(),
             cwd: None,
@@ -120,6 +121,7 @@ pub(super) fn replace_leaf_with_split(
     if path.is_empty() {
         if let LayoutNode::Leaf(existing) = node {
             let new_leaf = LayoutNode::Leaf(WindowSlot {
+                placement: Default::default(),
                 slot_id: new_slot_id,
                 command: String::new(),
                 cwd: None,
@@ -348,6 +350,7 @@ mod tests {
 
     fn leaf(id: u32) -> LayoutNode {
         LayoutNode::Leaf(WindowSlot {
+            placement: Default::default(),
             slot_id: id,
             command: format!("cmd{id}"),
             cwd: None,
@@ -440,6 +443,7 @@ mod tests {
             right: Box::new(leaf(2)),
         });
         let new_slot = WindowSlot {
+            placement: Default::default(),
             slot_id: 99,
             command: "new".into(),
             cwd: None,

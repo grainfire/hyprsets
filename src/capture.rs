@@ -10,7 +10,8 @@ use serde::Serialize;
 
 use crate::{
     config::{
-        AppConfig, LayoutNode, SplitDirection, SplitNode, WindowSlot, Workset, WorkspaceEntry,
+        AppConfig, LayoutNode, Placement, SplitDirection, SplitNode, WindowMode, WindowSlot,
+        Workset, WorkspaceEntry,
     },
     hyprctl::{self, Client, Monitor, WorkspaceBasic},
     run::{WorkspaceContext, WorkspaceTarget, collect_ancestor_pids, shell_escape},
@@ -66,6 +67,8 @@ pub(crate) struct ResolvedCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CapturedTile {
+    floating: bool,
+    monitor: i32,
     pub at: [i32; 2],
     pub size: [i32; 2],
     pub command: String,
@@ -279,7 +282,7 @@ fn capture_single_workspace(
         .collect();
 
     if matching.is_empty() {
-        bail!("no capturable tiled windows found on workspace {ws_rule}");
+        bail!("no capturable windows found on workspace {ws_rule}");
     }
 
     let primary_monitor_name = matching
@@ -292,10 +295,10 @@ fn capture_single_workspace(
     });
 
     if tiles.is_empty() {
-        bail!("no capturable tiled windows could be resolved on workspace {ws_rule}");
+        bail!("no capturable windows could be resolved on workspace {ws_rule}");
     }
 
-    let layout = infer_layout_tree(&tiles);
+    let layout = captured_layout(tiles, monitor_by_id, notes);
     let commands = collect_layout_commands(&layout);
 
     Ok(Workset {
@@ -369,7 +372,7 @@ fn capture_all_workspaces(
         if tiles.is_empty() {
             continue;
         }
-        let layout = infer_layout_tree(&tiles);
+        let layout = captured_layout(tiles, monitor_by_id, notes);
         let commands = collect_layout_commands(&layout);
         let ws_target = WorkspaceTarget::from_context(&WorkspaceContext::from_basic(ws_basic));
         let ws_rule = ws_target.hypr_rule_spec();
@@ -386,7 +389,7 @@ fn capture_all_workspaces(
     }
 
     if entries.is_empty() {
-        bail!("no capturable tiled windows found on any normal workspace");
+        bail!("no capturable windows found on any normal workspace");
     }
 
     Ok(Workset {
@@ -494,18 +497,6 @@ fn filter_capturable_client(
     if client.class.trim().is_empty() {
         return false;
     }
-    if client.floating {
-        let title = if client.title.is_empty() {
-            "(no title)"
-        } else {
-            client.title.as_str()
-        };
-        notes.push(format!(
-            "note: skipping floating window '{}' ({})",
-            client.class, title
-        ));
-        return false;
-    }
     if !include_self && ancestors.contains(&client.pid) {
         notes.push(format!(
             "note: skipping self/parent window '{}' (pid {})",
@@ -586,6 +577,8 @@ where
                 .collect();
 
             tiles.push(CapturedTile {
+                floating: geom_source.floating,
+                monitor: geom_source.monitor,
                 at: geom_source.at,
                 size: geom_source.size,
                 command: primary.command,
@@ -597,6 +590,8 @@ where
             visited.insert(client.address.as_str());
             if let Some(res) = resolve(client) {
                 tiles.push(CapturedTile {
+                    floating: client.floating,
+                    monitor: client.monitor,
                     at: client.at,
                     size: client.size,
                     command: res.command,
@@ -611,6 +606,53 @@ where
     tiles
 }
 
+fn captured_layout(
+    tiles: Vec<CapturedTile>,
+    monitors: &HashMap<i32, &Monitor>,
+    notes: &mut Vec<String>,
+) -> LayoutNode {
+    let (floating, tiled): (Vec<_>, Vec<_>) = tiles.into_iter().partition(|t| t.floating);
+    let mut next_id = 1;
+    let mut roots = Vec::new();
+    if !tiled.is_empty() {
+        roots.push(infer_layout_tree(&tiled));
+        next_id += tiled.len() as u32;
+    }
+    for tile in &floating {
+        let pos = monitors
+            .get(&tile.monitor)
+            .and_then(|m| Some((tile.at[0].checked_sub(m.x)?, tile.at[1].checked_sub(m.y)?)));
+        if pos.is_none() {
+            notes.push(format!(
+                "note: slot #{} has no usable monitor origin, using center",
+                next_id
+            ));
+        }
+        let placement = Placement {
+            mode: WindowMode::Floating,
+            width: (tile.size[0] > 0).then_some(tile.size[0]),
+            height: (tile.size[1] > 0).then_some(tile.size[1]),
+            x: pos.map(|p| p.0),
+            y: pos.map(|p| p.1),
+        };
+        roots.push(captured_leaf(tile, &mut next_id, placement));
+    }
+    // Balanced editor containers keep overlapping floats out of split inference.
+    fn combine(mut roots: Vec<LayoutNode>) -> LayoutNode {
+        if roots.len() == 1 {
+            return roots.pop().unwrap();
+        }
+        let right = roots.split_off(roots.len().div_ceil(2));
+        LayoutNode::Split(SplitNode {
+            direction: SplitDirection::Horizontal,
+            ratio: 1.0,
+            left: Box::new(combine(roots)),
+            right: Box::new(combine(right)),
+        })
+    }
+    combine(roots)
+}
+
 pub(crate) fn infer_layout_tree(tiles: &[CapturedTile]) -> LayoutNode {
     assert!(
         !tiles.is_empty(),
@@ -620,20 +662,31 @@ pub(crate) fn infer_layout_tree(tiles: &[CapturedTile]) -> LayoutNode {
     infer_layout_inner(tiles, &mut next_id)
 }
 
+fn captured_leaf(tile: &CapturedTile, next_id: &mut u32, placement: Placement) -> LayoutNode {
+    let slot_id = *next_id;
+    *next_id += 1;
+    LayoutNode::Leaf(WindowSlot {
+        placement,
+        slot_id,
+        command: tile.command.clone(),
+        cwd: tile.cwd.clone(),
+        env: HashMap::new(),
+        wait_after_ms: None,
+        group: tile.group.clone(),
+        match_class: tile.match_class.clone(),
+    })
+}
+
 fn infer_layout_inner(tiles: &[CapturedTile], next_id: &mut u32) -> LayoutNode {
-    if tiles.len() == 1 {
-        let tile = &tiles[0];
-        let slot_id = *next_id;
-        *next_id += 1;
-        return LayoutNode::Leaf(WindowSlot {
-            slot_id,
-            command: tile.command.clone(),
-            cwd: tile.cwd.clone(),
-            env: HashMap::new(),
-            wait_after_ms: None,
-            group: tile.group.clone(),
-            match_class: tile.match_class.clone(),
-        });
+    if let [tile] = tiles {
+        return captured_leaf(
+            tile,
+            next_id,
+            Placement {
+                mode: WindowMode::Tiled,
+                ..Default::default()
+            },
+        );
     }
 
     // 1. Try vertical cuts (SplitDirection::Horizontal: left vs right).
@@ -1156,6 +1209,8 @@ mod tests {
 
     fn tile(at: [i32; 2], size: [i32; 2], cmd: &str) -> CapturedTile {
         CapturedTile {
+            floating: false,
+            monitor: 0,
             at,
             size,
             command: cmd.to_string(),
@@ -1562,6 +1617,10 @@ Exec=omarchy-launch-webapp "https://app.slack.com/client"
             "[Desktop Entry]\nExec=/usr/bin/code\nStartupWMClass=Code\n",
         );
 
+        desktop.insert_desktop_entry(
+            "pavucontrol",
+            "[Desktop Entry]\nExec=/usr/bin/pavucontrol\nStartupWMClass=pavucontrol\n",
+        );
         let ws3 = WorkspaceBasic {
             id: 3,
             name: "3".into(),
@@ -1616,6 +1675,8 @@ Exec=omarchy-launch-webapp "https://app.slack.com/client"
         let monitors = vec![Monitor {
             id: 0,
             name: "DP-1".into(),
+            x: -1920,
+            y: 60,
             ..Default::default()
         }];
         let mut ancestors = HashSet::new();
@@ -1642,10 +1703,53 @@ Exec=omarchy-launch-webapp "https://app.slack.com/client"
         assert_eq!(result.workset.name, "Snapshot");
         assert_eq!(result.workset.workspace.as_deref(), Some("3"));
         assert_eq!(result.workset.monitor.as_deref(), Some("DP-1"));
-        assert_eq!(result.workset.commands, vec!["/usr/bin/code"]);
-        assert_eq!(result.notes.len(), 3);
-        assert!(result.notes[0].contains("skipping floating window 'pavucontrol'"));
-        assert!(result.notes[1].contains("skipping self/parent window 'foot' (pid 1003)"));
-        assert!(result.notes[2].contains("could not resolve launch command for 'unknown-app'"));
+        assert_eq!(
+            result.workset.commands,
+            vec!["/usr/bin/code", "/usr/bin/pavucontrol"]
+        );
+        let (tiles, floats) = result.workset.layout.unwrap().partition_windows();
+        assert!(matches!(tiles, Some(LayoutNode::Leaf(_))));
+        let LayoutNode::Leaf(slot) = &floats[0] else {
+            panic!()
+        };
+        assert_eq!(
+            slot.placement,
+            Placement {
+                mode: WindowMode::Floating,
+                width: Some(500),
+                height: Some(400),
+                x: Some(2020),
+                y: Some(40)
+            }
+        );
+        assert_eq!(result.notes.len(), 2);
+        assert!(result.notes[0].contains("skipping self/parent window 'foot' (pid 1003)"));
+        assert!(result.notes[1].contains("could not resolve launch command for 'unknown-app'"));
+        let mut opts = opts;
+        opts.all_workspaces = true;
+        let only =
+            capture_workset_from_snapshot(&opts, &clients[1..2], &monitors, &ancestors, &desktop)
+                .unwrap();
+        let root = only.workset.workspaces[0].layout.as_ref().unwrap();
+        assert!(root.partition_windows().0.is_none());
+        assert_eq!(root.partition_windows().1.len(), 1);
+    }
+
+    #[test]
+    fn overlapping_float_preserves_tiled_splits_and_ids() {
+        let mut tiles = vec![
+            tile([0, 0], [800, 900], "left"),
+            tile([800, 0], [400, 900], "right"),
+        ];
+        let expected = toml::to_string(&infer_layout_tree(&tiles)).unwrap();
+        let mut overlay = tile([250, 30], [900, 700], "overlay");
+        overlay.floating = true;
+        tiles.insert(0, overlay);
+        let root = captured_layout(tiles, &HashMap::new(), &mut Vec::new());
+        let (tree, floats) = root.partition_windows();
+        assert_eq!(toml::to_string(&tree.unwrap()).unwrap(), expected);
+        assert!(
+            matches!(&floats[0],LayoutNode::Leaf(slot) if slot.slot_id==3 && slot.placement.x.is_none())
+        );
     }
 }

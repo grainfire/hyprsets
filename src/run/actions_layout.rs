@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 
 use crate::{
-    config::{LayoutNode, WindowSlot},
+    config::{LayoutNode, WindowMode, WindowSlot},
     hyprctl::{self, Client},
 };
 
@@ -34,6 +34,7 @@ const GENERIC_TERMINALS: &[&str] = &[
 
 fn transient_slot(command: &str) -> WindowSlot {
     WindowSlot {
+        placement: Default::default(),
         slot_id: 0,
         command: command.to_string(),
         cwd: None,
@@ -247,7 +248,10 @@ pub(super) fn visit_commands(
     visit: &mut impl FnMut(&WindowSlot, Option<usize>),
 ) {
     if let Some(layout) = &entry.layout {
-        visit_slots(layout, false, visit);
+        let (tiles, floats) = layout.partition_windows();
+        for node in tiles.iter().chain(&floats) {
+            visit_slots(node, false, visit);
+        }
     } else {
         for cmd in &entry.commands {
             visit(&transient_slot(cmd), None);
@@ -530,7 +534,10 @@ pub(crate) fn run_layout(
     };
 
     let mut pending_ratio = None;
-    run_layout_inner(node, &mut state, &mut pending_ratio)?;
+    let (tiles, floats) = node.partition_windows();
+    for root in tiles.iter().chain(&floats) {
+        run_layout_inner(root, &mut state, &mut pending_ratio)?;
+    }
     Ok(())
 }
 
@@ -548,11 +555,12 @@ fn run_layout_inner(
 
             print!("[Slot {}/{}] ", state.launched + 1, state.total_slots);
             let anchor = acquire_slot_window(slot, state, pending_ratio)?;
-
-            if !slot.group.is_empty()
-                && let Some(anchor_addr) = &anchor
-            {
-                attach_group_tabs(slot, anchor_addr, state)?;
+            if !slot.group.is_empty() {
+                attach_group_tabs(slot, &anchor, state)?;
+            }
+            // Build native groups before floating their shared frame.
+            if slot.placement.mode == WindowMode::Floating {
+                hyprctl::apply_placement(&anchor, slot.placement)?;
             }
 
             let remaining = state.total_slots.saturating_sub(state.launched);
@@ -570,7 +578,7 @@ fn run_layout_inner(
                 );
                 thread::sleep(launch_delay);
             }
-            Ok(anchor)
+            Ok(Some(anchor))
         }
         LayoutNode::Split(split) => {
             let hypr_ratio = to_hypr_split_ratio(split.ratio);
@@ -640,7 +648,7 @@ fn acquire_slot_window(
     slot: &WindowSlot,
     state: &mut LayoutRunState<'_>,
     pending_ratio: &mut Option<f32>,
-) -> Result<Option<String>> {
+) -> Result<String> {
     if state.opts.reuse {
         let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
         if let Some(reused) = find_reusable_client(slot, &clients, state.claimed) {
@@ -671,10 +679,13 @@ fn acquire_slot_window(
                 state.opts.verbose,
                 state.workspace_target,
             )?;
+            if slot.placement.mode == WindowMode::Tiled {
+                hyprctl::apply_placement(&addr, slot.placement)?;
+            }
             if let Some(ratio) = pending_ratio.take() {
                 apply_split_ratio(ratio, state.opts.verbose);
             }
-            return Ok(Some(addr));
+            return Ok(addr);
         }
     }
 
@@ -688,6 +699,9 @@ fn acquire_slot_window(
     state.launched += 1;
     state.claimed.insert(addr.clone());
 
+    if slot.placement.mode == WindowMode::Tiled {
+        hyprctl::apply_placement(&addr, slot.placement)?;
+    }
     if let Some(ratio) = pending_ratio.take() {
         let _ = focus_window(
             addr.clone(),
@@ -698,7 +712,7 @@ fn acquire_slot_window(
         apply_split_ratio(ratio, state.opts.verbose);
     }
 
-    Ok(Some(addr))
+    Ok(addr)
 }
 
 fn attach_group_tabs(
@@ -920,6 +934,7 @@ mod tests {
 
     fn sample_slot(slot_id: u32, command: &str) -> WindowSlot {
         WindowSlot {
+            placement: Default::default(),
             slot_id,
             command: command.into(),
             cwd: None,

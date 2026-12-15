@@ -303,3 +303,146 @@ esac
     );
     assert_eq!(text.matches("DP-1").count(), 2, "{text}");
 }
+
+const SLOT: &str = r#"
+[[workset]]
+id="demo"
+name="Demo"
+desc=""
+workspace="1"
+[workset.layout]
+type="leaf"
+slot_id=1
+command="true"
+match_class="Notes"
+"#;
+
+#[test]
+fn invalid_geometry_stops_even_keep_before_hyprctl() {
+    let dir = Sandbox::new();
+    dir.executable("hyprctl", "#!/bin/sh\n: > called");
+    for fields in [
+        "width=500",
+        "mode='tiled'\nx=0\ny=0",
+        "mode='floating'\nx=12",
+        "mode='floating'\nheight=0",
+        "mode='floating'\nwidth=-1",
+        "mode='other'",
+    ] {
+        dir.write("sets.toml", &format!("{SLOT}{fields}"));
+        for args in [&["validate"][..], &["run", "demo", "--keep"]] {
+            let out = dir.run(args);
+            assert!(!out.status.success(), "{fields}: {out:?}");
+        }
+    }
+    assert!(!dir.0.join("called").exists());
+}
+
+#[test]
+fn floating_dispatch_targets_new_and_reused_clients() {
+    let dir = Sandbox::new();
+    dir.executable("hyprctl",r#"#!/bin/sh
+case "$*" in
+"monitors -j") echo '[{"id":3,"x":-1600,"y":80,"focused":true,"activeWorkspace":{"id":1,"name":"1"}}]' ;;
+"activewindow -j") echo '{"address":"0xaa","workspace":{"id":1,"name":"1"}}' ;;
+"clients -j")
+    if [ -f launched ]; then
+        echo '[{"address":"0xaa","monitor":3,"class":"Notes","workspace":{"id":1,"name":"1"},"size":[500,400]}]'
+    else echo '[]'
+    fi ;;
+eval*)
+    echo "$*" >> actions
+    case "$*" in *exec_cmd*) : > launched ;; esac
+    echo ok ;;
+*) exit 1 ;;
+esac
+"#);
+    dir.write("sets.toml", &format!("{SLOT}mode='floating'\nwidth=640"));
+    let out = dir.run(&["run", "demo", "--keep"]);
+    assert!(out.status.success(), "{out:?}");
+    let log = fs::read_to_string(dir.0.join("actions")).unwrap();
+    assert!(log.contains("window.float({ action = \"on\", window = \"address:0xaa\""));
+    assert!(log.contains("window.resize({ x = 640, y = 400"));
+    assert!(log.contains("window.center({ window = \"address:0xaa\""));
+    dir.write("actions", "");
+    dir.write("sets.toml", &format!("{SLOT}mode='floating'\nx=120\ny=-20"));
+    let preview = dir.run(&["run", "demo", "--keep", "--reuse", "--dry-run"]);
+    let text = String::from_utf8(preview.stdout).unwrap();
+    assert!(
+        text.contains("Floating auto×auto at 120,-20") && text.contains("would reuse Notes"),
+        "{text}"
+    );
+    assert_eq!(fs::read_to_string(dir.0.join("actions")).unwrap(), "");
+    let out = dir.run(&["run", "demo", "--keep", "--reuse"]);
+    assert!(out.status.success(), "{out:?}");
+    let log = fs::read_to_string(dir.0.join("actions")).unwrap();
+    assert!(
+        log.contains(
+            "window.move({ x = -1480, y = 60, relative = false, window = \"address:0xaa\""
+        ),
+        "{log}"
+    );
+    assert!(!log.contains("exec_cmd") && !log.contains("resize") && !log.contains("center"));
+    for mode in ["default", "tiled"] {
+        dir.write("actions", "");
+        dir.write("sets.toml", &format!("{SLOT}mode='{mode}'"));
+        let out = dir.run(&["run", "demo", "--keep", "--reuse"]);
+        assert!(out.status.success(), "{out:?}");
+        let log = fs::read_to_string(dir.0.join("actions")).unwrap();
+        assert_eq!(log.contains("window.float"), mode == "tiled");
+        assert!(!log.contains("action = \"on\""));
+    }
+}
+
+#[test]
+fn floating_slot_does_not_consume_a_split_or_the_first_reuse_match() {
+    let dir = Sandbox::new();
+    dir.write(
+        "sets.toml",
+        r#"
+[[workset]]
+id="demo"
+name="Demo"
+desc=""
+workspace="1"
+[workset.layout]
+type="split"
+direction="horizontal"
+ratio=1.0
+[workset.layout.left]
+type="leaf"
+slot_id=1
+command="true"
+match_class="Notes"
+mode="floating"
+[workset.layout.right]
+type="leaf"
+slot_id=2
+command="true"
+match_class="Notes"
+mode="tiled"
+wait_after_ms=0
+"#,
+    );
+    dir.executable("hyprctl",r#"#!/bin/sh
+case "$*" in
+"monitors -j") echo '[{"focused":true,"activeWorkspace":{"id":1,"name":"1"}}]' ;;
+"activewindow -j") echo '{"address":"0xa","workspace":{"id":1,"name":"1"}}' ;;
+"clients -j") echo '[{"address":"0xa","class":"Notes","workspace":{"id":1}},{"address":"0xb","class":"Notes","workspace":{"id":1}}]' ;;
+eval*) echo "$*" >> actions; echo ok ;;
+*) exit 1 ;;
+esac
+"#);
+    let out = dir.run(&["run", "demo", "--keep", "--reuse"]);
+    assert!(out.status.success(), "{out:?}");
+    let log = fs::read_to_string(dir.0.join("actions")).unwrap();
+    assert!(
+        log.contains("action = \"off\", window = \"address:0xa\"")
+            && log.contains("action = \"on\", window = \"address:0xb\""),
+        "{log}"
+    );
+    assert!(
+        !log.contains("preselect") && !log.contains("splitratio"),
+        "{log}"
+    );
+}

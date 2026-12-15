@@ -14,6 +14,10 @@ impl EditorApp {
         self.finish_drag();
         match self.mode.clone() {
             Mode::Normal => self.handle_key_normal(key),
+            Mode::Placement(form) => {
+                self.edit_placement(key.code, form);
+                Ok(None)
+            }
             Mode::EditSlot {
                 mut buffer,
                 mut cursor,
@@ -67,6 +71,7 @@ impl EditorApp {
             KeyCode::Char('j') => self.move_tab(1),
             KeyCode::Tab => self.move_tab(1),
             KeyCode::BackTab => self.move_tab(-1),
+            KeyCode::Char('f') => self.open_placement(),
             KeyCode::Char('h') => self.split_selected(super::SplitDirection::Horizontal),
             KeyCode::Char('v') => self.split_selected(super::SplitDirection::Vertical),
             KeyCode::Char('s') => self.split_selected(super::SplitDirection::Vertical),
@@ -495,6 +500,7 @@ impl EditorApp {
             ToolbarAction::RatioUp => self.bump_ratio(0.1),
             ToolbarAction::RatioDown => self.bump_ratio(-0.1),
             ToolbarAction::Delete => self.confirm_delete_selected(),
+            ToolbarAction::Placement => self.open_placement(),
             ToolbarAction::EditCmd => self.start_edit_command(),
             ToolbarAction::Swap => self.swap_with_next(),
             ToolbarAction::EditWorkset => self.start_edit_workset(),

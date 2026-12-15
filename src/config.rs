@@ -96,6 +96,8 @@ pub enum LayoutNode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowSlot {
+    #[serde(flatten)]
+    pub placement: Placement,
     pub slot_id: u32,
     pub command: String,
     #[serde(default)]
@@ -108,6 +110,106 @@ pub struct WindowSlot {
     pub group: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_class: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowMode {
+    #[default]
+    Default,
+    Tiled,
+    Floating,
+}
+
+impl WindowMode {
+    fn is_default(&self) -> bool {
+        *self == Self::Default
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Placement {
+    #[serde(default, skip_serializing_if = "WindowMode::is_default")]
+    pub mode: WindowMode,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+}
+
+impl Placement {
+    pub fn validate(self) -> Result<()> {
+        if self.mode != WindowMode::Floating
+            && [self.width, self.height, self.x, self.y]
+                .iter()
+                .any(Option::is_some)
+        {
+            bail!("geometry requires floating mode");
+        }
+        if self.width.is_some_and(|v| v <= 0) || self.height.is_some_and(|v| v <= 0) {
+            bail!("width and height must be positive");
+        }
+        if self.x.is_some() != self.y.is_some() {
+            bail!("provide both x and y or neither");
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for Placement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.mode)?;
+        if self.mode == WindowMode::Floating {
+            let dim = |v: Option<i32>| v.map_or_else(|| "auto".into(), |n| n.to_string());
+            write!(f, " {}×{}", dim(self.width), dim(self.height))?;
+            match (self.x, self.y) {
+                (None, None) => write!(f, " centered")?,
+                (Some(x), Some(y)) => write!(f, " at {x},{y}")?,
+                _ => write!(f, " incomplete position")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+impl LayoutNode {
+    pub fn validate_placement(&self) -> Result<()> {
+        match self {
+            Self::Leaf(slot) => slot
+                .placement
+                .validate()
+                .with_context(|| format!("invalid placement for slot #{}", slot.slot_id)),
+            Self::Split(split) => {
+                split.left.validate_placement()?;
+                split.right.validate_placement()
+            }
+        }
+    }
+
+    // Floating leaves share the editor tree, but consume no split at launch.
+    pub fn partition_windows(&self) -> (Option<Self>, Vec<Self>) {
+        fn project(node: &LayoutNode, floats: &mut Vec<LayoutNode>) -> Option<LayoutNode> {
+            match node {
+                LayoutNode::Leaf(slot) if slot.placement.mode == WindowMode::Floating => {
+                    floats.push(node.clone());
+                    None
+                }
+                LayoutNode::Leaf(_) => Some(node.clone()),
+                LayoutNode::Split(s) => match (project(&s.left, floats), project(&s.right, floats))
+                {
+                    (Some(left), Some(right)) => Some(LayoutNode::Split(SplitNode {
+                        direction: s.direction,
+                        ratio: s.ratio,
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    })),
+                    (left, right) => left.or(right),
+                },
+            }
+        }
+        let mut floats = Vec::new();
+        (project(self, &mut floats), floats)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,6 +295,7 @@ impl AppConfig {
             direction: SplitDirection::Horizontal,
             ratio: 1.2,
             left: Box::new(LayoutNode::Leaf(WindowSlot {
+                placement: Default::default(),
                 slot_id: 1,
                 command: String::from(r#"code -n "$HOME/ws/demo""#),
                 cwd: None,
@@ -202,6 +305,7 @@ impl AppConfig {
                 match_class: None,
             })),
             right: Box::new(LayoutNode::Leaf(WindowSlot {
+                placement: Default::default(),
                 slot_id: 2,
                 command: String::from(
                     r#"omarchy-launch-browser --new-window "https://example.com""#,

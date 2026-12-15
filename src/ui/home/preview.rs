@@ -89,7 +89,36 @@ impl HomeApp {
         );
         let body = Rect::new(inner.x, inner.y + 2, inner.width, inner.height - 2);
         if let Some(root) = layout {
-            draw_node(f, body, root);
+            let (tiles, floats) = root.partition_windows();
+            let reserved = if tiles.is_some() {
+                body.height.min(3)
+            } else {
+                0
+            };
+            let n = floats.len().min((body.height - reserved) as usize) as u16;
+            let tile_height = if tiles.is_some() { body.height - n } else { 0 };
+            if let Some(root) = tiles {
+                draw_node(f, Rect::new(body.x, body.y, body.width, tile_height), &root);
+            }
+            let lines: Vec<_> = floats
+                .iter()
+                .take(n as usize)
+                .filter_map(|node| {
+                    let LayoutNode::Leaf(slot) = node else {
+                        return None;
+                    };
+                    Some(Line::raw(format!(
+                        " #{} {} · {}",
+                        slot.slot_id,
+                        slot.placement,
+                        slot.match_class.as_ref().unwrap_or(&slot.command)
+                    )))
+                })
+                .collect();
+            f.render_widget(
+                Paragraph::new(lines),
+                Rect::new(body.x, body.y + tile_height, body.width, n),
+            );
         } else {
             let lines: Vec<_> = commands
                 .iter()
@@ -144,6 +173,9 @@ fn draw_node(f: &mut Frame, area: Rect, node: &LayoutNode) {
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             )];
+            if slot.placement != Default::default() {
+                lines.push(Line::raw(slot.placement.to_string()));
+            }
             lines.extend(slot.group.iter().map(|cmd| Line::raw(format!("+ {cmd}"))));
             let padding = inner.height.saturating_sub(lines.len() as u16) / 2;
             let text_area = if lines

@@ -1,6 +1,6 @@
 # HyprSets
 
-HyprSets is a fast, lightweight TUI and CLI launcher for Hyprland worksets — define or snapshot a set of apps and a tiled split layout, then reopen or organize whole workspaces from the terminal, a keybinding, or login startup.
+HyprSets is a fast, lightweight TUI and CLI launcher for Hyprland worksets — define or snapshot a set of apps and tiled splits and floating windows, then reopen or organize whole workspaces from the terminal, a keybinding, or login startup.
 
 > **Maintained fork of [`agata/hyprsets`](https://github.com/agata/hyprsets):** Rebuilt around direct `hyprctl` JSON + Hyprland `0.55–0.57+` Lua dispatchers (`hl.dispatch`), workspace capture (CLI and in-app TUI), multi-workspace & multi-monitor sets, native Hyprland tab groups, window reuse, silent launching, and Omarchy desktop integration.
 
@@ -85,6 +85,7 @@ Config path: `~/.config/hyprsets/hyprsets.toml` by default (override with `-c, -
   - `--reuse`: reuse matching already-open windows instead of launching duplicates.
   - `--silent`: launch in the background via workspace launch rules and restore your original monitor/workspace focus afterward.
 - `hyprsets capture <id> [--name <NAME>] [--desc <DESC>] [--workspace <WS> | --all-workspaces] [--tab <TAB_ID>] [--force] [--include-self] [--dry-run]` — snapshot a live workspace (or all non-empty numbered and named workspaces except special workspaces with `--all-workspaces`) as a workset:
+  - Records floating sizes and monitor-relative positions, including workspaces with only floating windows. The Home capture dialog uses the same logic.
   - Infers the recursive tiled split tree, ratios, monitor, and native Hyprland tab groups (`group = [...]`).
   - Resolves launch commands for Omarchy web apps (`omarchy-launch-webapp`), browsers (`omarchy-launch-browser`), `.desktop` entries, and plain terminals with working directories (`cwd`).
   - Automatically excludes `hyprsets` itself and its parent terminal unless `--include-self` is passed; `--dry-run` prints generated TOML to stdout without touching your config file.
@@ -175,10 +176,11 @@ The layout preview reads the loaded workset. The dry run queries Hyprland on dem
 
 **Editor:**
 - Use `[` and `]` to switch between workspaces. Slot edits and the workspace target apply to the selected entry. The name, ID, description, and tab apply to the whole workset.
-- Command-only entries show all commands in launch order. Editing commands, swapping them, or changing metadata keeps sequential launching. Splitting, resizing, or setting a slot delay converts the selected entry to a tiled layout.
+- Command-only entries show all commands in launch order. Editing commands, swapping them, or changing metadata keeps sequential launching. Splitting, resizing, changing placement, or setting a slot delay converts the selected entry to a layout.
 - Navigation: `Tab`/`Shift+Tab` or `j`/`k`/`l` to move between slots.
 - Split: `h` for horizontal, `v` or `s` for vertical; drag split bars with the mouse.
 - Ratio: `+` / `-` to adjust the active split.
+- Press `f` or click **Placement** for the selected slot. On Mode, press ←, → or Space to cycle Default, Tiled and Floating. Use Tab or Shift+Tab to move through width, height, X and Y. Backspace removes a digit and Delete clears the field. Enter saves and Esc cancels.
 - Commands & delay: `Enter` or `c` to edit the current slot command and optional `wait_after_ms`.
 - Workset info: `e` or `F2` to edit name, ID, target workspace, description, or tab.
 - Delete / swap: `x` or `d` to delete a slot (with confirmation); `w` swaps the selected slot with the next one.
@@ -272,6 +274,32 @@ Configuration notes:
 - `cwd` and `env` can be set per workset, workspace entry, or slot (more specific layers override defaults; `env` keys must be valid POSIX names `[A-Za-z_][A-Za-z0-9_]*` and are exported for compound commands).
 - `wait_after_ms` on a layout slot overrides the default `150ms` settle pause after its window appears.
 - Slot `command` strings are executed through Hyprland's `hl.dsp.exec_cmd`, so shell quoting applies.
+
+### Per-window placement
+
+Set these fields on any layout leaf, including under `[[workset.workspaces]]`. For example, this workset opens a single floating terminal.
+
+```toml
+[[workset]]
+id = "notes"
+name = "Notes"
+desc = "Floating terminal"
+
+[workset.layout]
+type = "leaf"
+slot_id = 1
+command = "xdg-terminal-exec"
+mode = "floating"
+width = 800
+height = 550
+x = 120
+y = 80
+```
+
+- Omitting `mode` or setting `mode = "default"` leaves the window state to Hyprland, as in older configs. Use `"tiled"` to force tiling or `"floating"` to float new and reused windows.
+- Only floating slots accept geometry. Width and height are independently optional positive integers in logical pixels. A blank dimension keeps the window’s current size on that axis.
+- Omit both `x` and `y` to center after resizing. Set both to signed offsets from the destination monitor’s top left. Capture subtracts the source monitor origin, so changing monitors preserves local offsets. Sizes and positions do not scale to fit a smaller display. Apps and compositor rules may constrain geometry.
+- The editor gives each slot a selectable cell. Launch and the Home preview remove floating cells from the split tree and keep the remaining split ratios. Floating windows follow tiled windows in editor order. Use `p` for the layout, `r` for the launch preview, or `hyprsets run notes --dry-run` to check placement without moving anything.
 
 ## Development
 - Run before pushing:

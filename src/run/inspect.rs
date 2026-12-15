@@ -138,6 +138,9 @@ fn check_layout(
         }
         LayoutNode::Leaf(slot) => {
             let at = format!("{at} slot #{}", slot.slot_id);
+            if let Err(err) = slot.placement.validate() {
+                errors.push(format!("{at}: {err}"));
+            }
             if !ids.insert(slot.slot_id) {
                 errors.push(format!("{at}: duplicate slot id"));
             }
@@ -338,6 +341,11 @@ pub fn preview_report(ws: &Workset, opts: RunOptions) -> Result<Preview> {
             } else {
                 format!("Slot #{}", slot.slot_id)
             };
+            if slot.placement != Default::default() {
+                report
+                    .lines
+                    .push(format!("  {kind} placement: {}", slot.placement));
+            }
             let matched = find_reusable_client(slot, &clients, &claimed);
             if reuse && let Some(c) = matched {
                 claimed.insert(c.address.clone());

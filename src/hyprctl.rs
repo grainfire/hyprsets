@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::{
-    config::SplitDirection,
+    config::{Placement, SplitDirection, WindowMode},
     run::{WorkspaceTarget, WorkspaceTargetKind},
 };
 
@@ -34,6 +34,8 @@ pub struct Client {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Monitor {
+    pub x: i32,
+    pub y: i32,
     pub id: i32,
     pub name: String,
     pub description: String,
@@ -218,6 +220,50 @@ pub fn format_layout_preselect(direction: SplitDirection) -> String {
     match direction {
         SplitDirection::Horizontal => "hl.dsp.layout(\"preselect r\")".to_string(),
         SplitDirection::Vertical => "hl.dsp.layout(\"preselect d\")".to_string(),
+    }
+}
+
+pub fn apply_placement(addr: &str, p: Placement) -> Result<()> {
+    p.validate()?;
+    let action = match p.mode {
+        WindowMode::Default => return Ok(()),
+        WindowMode::Tiled => "off",
+        WindowMode::Floating => "on",
+    };
+    let window = lua_string(&format!("address:{addr}"));
+    eval_dispatch(&format!(
+        "hl.dsp.window.float({{ action = \"{action}\", window = {window} }})"
+    ))?;
+    if p.mode == WindowMode::Tiled {
+        return Ok(());
+    }
+    // Query after moving and floating so partial sizes and monitor offsets use the destination.
+    let current = clients()?
+        .into_iter()
+        .find(|c| c.address == addr)
+        .context("floating window disappeared")?;
+    if p.width.is_some() || p.height.is_some() {
+        let w = p.width.unwrap_or(current.size[0]);
+        let h = p.height.unwrap_or(current.size[1]);
+        if w <= 0 || h <= 0 {
+            bail!("unavailable floating size for {addr}");
+        }
+        eval_dispatch(&format!(
+            "hl.dsp.window.resize({{ x = {w}, y = {h}, relative = false, window = {window} }})"
+        ))?;
+    }
+    if let (Some(x), Some(y)) = (p.x, p.y) {
+        let m = monitors()?
+            .into_iter()
+            .find(|m| m.id == current.monitor)
+            .context("destination monitor unavailable")?;
+        let x = m.x.checked_add(x).context("floating x overflow")?;
+        let y = m.y.checked_add(y).context("floating y overflow")?;
+        eval_dispatch(&format!(
+            "hl.dsp.window.move({{ x = {x}, y = {y}, relative = false, window = {window} }})"
+        ))
+    } else {
+        eval_dispatch(&format!("hl.dsp.window.center({{ window = {window} }})"))
     }
 }
 

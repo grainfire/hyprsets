@@ -464,6 +464,11 @@ fn wait_for_target_workspace(target: &WorkspaceTarget, verbose: bool) -> Result<
 
 pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan>) -> Result<()> {
     let entries = effective_workspaces(ws);
+    for entry in &entries {
+        if let Some(layout) = &entry.layout {
+            layout.validate_placement()?;
+        }
+    }
     if opts.clean_policy == CleanPolicy::Clean
         || (opts.clean_policy == CleanPolicy::Prompt && io::stdin().is_terminal())
     {

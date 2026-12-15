@@ -116,6 +116,7 @@ mod tests {
 
     fn sample_leaf(slot_id: u32, command: &str) -> LayoutNode {
         LayoutNode::Leaf(WindowSlot {
+            placement: Default::default(),
             slot_id,
             command: command.to_string(),
             cwd: None,
@@ -447,6 +448,49 @@ mod tests {
             saved.workspaces[1].layout,
             Some(LayoutNode::Split(_))
         ));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn placement_dialog_validates_cancels_and_round_trips() {
+        use crossterm::event::{KeyCode::*, KeyEvent, KeyModifiers};
+        let path = temp_config_path("placement");
+        let mut ws = sample_workset("placement");
+        ws.commands = vec!["notes".into()];
+        let mut app = super::super::EditorApp::new(ws, path.clone());
+        let original = fs::read(&path).unwrap();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        for code in [
+            Char('f'),
+            Right,
+            Esc,
+            Char('f'),
+            Left,
+            Tab,
+            Char('8'),
+            Char('0'),
+            Tab,
+            Tab,
+            Char('-'),
+            Char('3'),
+            Enter,
+        ] {
+            app.handle_key(key(code)).unwrap();
+        }
+        assert_eq!(fs::read(&path).unwrap(), original);
+        for code in [Tab, Char('0'), Enter] {
+            app.handle_key(key(code)).unwrap();
+        }
+        let saved = AppConfig::read_only(&path).unwrap();
+        let Some(LayoutNode::Leaf(slot)) = &saved.worksets.last().unwrap().layout else {
+            panic!()
+        };
+        assert_eq!(slot.placement.to_string(), "Floating 80×auto at -3,0");
+        for code in [Char('f'), Left, Enter] {
+            app.handle_key(key(code)).unwrap();
+        }
+        assert_eq!(app.current_leaf().unwrap().placement.to_string(), "Tiled");
+        assert_eq!(app.current_leaf().unwrap().placement.width, None);
         cleanup(&path);
     }
 }

@@ -20,6 +20,7 @@ mod events;
 mod layout;
 pub(super) use layout::split_area;
 mod persistence;
+mod placement;
 mod render;
 
 use self::{
@@ -70,6 +71,7 @@ enum DialogField {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Mode {
     Normal,
+    Placement(placement::Form),
     EditSlot {
         buffer: String,
         cursor: usize,
@@ -95,6 +97,7 @@ enum ToolbarAction {
     RatioDown,
     Delete,
     EditCmd,
+    Placement,
     Swap,
     EditWorkset,
     Cancel,
