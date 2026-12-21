@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-21
+### Added
+- Set each layout slot to default, tiled or floating. Press `f` or click **Placement** in the editor, or use the `mode`, `width`, `height`, `x` and `y` fields in the config.
+- Position floating windows relative to the destination monitor, or leave the position blank to center them. Placement applies to new and reused windows.
+- Show window placement in the layout preview and the launch dry run. Invalid placement settings are reported by `hyprsets validate` and stop a launch before any windows change.
+
+### Changed
+- Capture records floating windows with their size and monitor-relative position instead of skipping them, including on workspaces with only floating windows. Captured tiled windows are saved with `mode = "tiled"`.
+- Floating windows launch after tiled windows and do not take up a split. Slots without a `mode` still follow Hyprland's window rules.
+
 ## [0.5.0] - 2026-12-13
 ### Added
 - Search the current tab with `/`, preview the saved layout with `p`, and open keyboard help with `?`.
