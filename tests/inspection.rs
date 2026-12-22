@@ -446,3 +446,148 @@ esac
         "{log}"
     );
 }
+
+#[test]
+fn missing_windows_do_not_stop_later_slots_tabs_or_workspaces() {
+    let dir = Sandbox::new();
+    // Slot 1 is the leftmost anchor, so slot 2 has to take over its place.
+    dir.write(
+        "sets.toml",
+        r#"
+[[workset]]
+id="demo"
+name="Demo"
+desc=""
+[[workset.workspaces]]
+workspace="1"
+[workset.workspaces.layout]
+type="split"
+direction="horizontal"
+ratio=3.0
+[workset.workspaces.layout.left]
+type="split"
+direction="vertical"
+ratio=1.0
+[workset.workspaces.layout.left.left]
+type="leaf"
+slot_id=1
+command="app-missing"
+launch_timeout_ms=150
+[workset.workspaces.layout.left.right]
+type="leaf"
+slot_id=2
+command="app-b"
+[workset.workspaces.layout.right]
+type="leaf"
+slot_id=3
+command="app-c"
+launch_timeout_ms=150
+group=["tab-missing", "app-d"]
+[[workset.workspaces]]
+workspace="2"
+[workset.workspaces.layout]
+type="leaf"
+slot_id=1
+command="app-e"
+"#,
+    );
+    dir.executable(
+        "hyprctl",
+        r#"#!/bin/sh
+ws=1
+[ -f on-2 ] && ws=2
+case "$*" in
+"monitors -j") echo "[{\"focused\":true,\"activeWorkspace\":{\"id\":$ws,\"name\":\"$ws\"}}]" ;;
+"activewindow -j") echo '{}' ;;
+"clients -j")
+    out=
+    for app in b c d e; do
+        w=1
+        [ $app = e ] && w=2
+        [ -f open-$app ] && out="$out${out:+,}{\"address\":\"0x$app\",\"class\":\"app-$app\",\"workspace\":{\"id\":$w,\"name\":\"$w\"}}"
+    done
+    echo "[$out]" ;;
+eval*)
+    echo "$*" >> actions
+    case "$*" in *'focus({ workspace = "2"'*) : > on-2 ;; esac
+    for app in b c d e; do
+        case "$*" in *exec_cmd*"app-$app"*) : > open-$app ;; esac
+    done
+    echo ok ;;
+*) exit 1 ;;
+esac
+"#,
+    );
+    let out = dir.run(&["run", "demo", "--keep"]);
+    let err = String::from_utf8(out.stderr).unwrap();
+    let log = fs::read_to_string(dir.0.join("actions")).unwrap();
+    assert!(!out.status.success(), "missing windows must be reported");
+    for expected in ["slot #1", "app-missing", "tab-missing"] {
+        assert!(err.contains(expected), "{expected} missing in {err}");
+    }
+
+    let at = |text: &str| {
+        log.find(text)
+            .unwrap_or_else(|| panic!("{text} missing in {log}"))
+    };
+    let order = [
+        at("app-missing"),
+        at("app-b"),
+        at("preselect r"),
+        at("app-c"),
+        at("splitratio 1.500 exact"),
+        at("tab-missing"),
+        at("app-d"),
+        at("app-e"),
+    ];
+    assert!(order.is_sorted(), "{order:?} in {log}");
+    // The inner split has only one window left, so it must not be applied.
+    assert!(!log.contains("preselect d"), "{log}");
+    assert_eq!(log.matches("splitratio").count(), 1, "{log}");
+    assert_eq!(log.matches("exec_cmd").count(), 6, "{log}");
+}
+
+#[test]
+fn zero_launch_timeout_is_invalid() {
+    let dir = Sandbox::new();
+    dir.executable("true", "#!/bin/sh\n");
+    dir.write("sets.toml", &format!("{SLOT}launch_timeout_ms=0"));
+    let out = dir.run(&["validate"]);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(!out.status.success());
+    assert!(err.contains("launch_timeout_ms"), "{err}");
+}
+
+#[test]
+fn capture_updates_the_target_of_a_symlinked_config() {
+    let dir = Sandbox::new();
+    dir.executable(
+        "hyprctl",
+        r#"#!/bin/sh
+case "$*" in
+"monitors -j") echo '[{"id":1,"name":"DP-1"}]' ;;
+"clients -j") echo '[{"address":"0xa","monitor":1,"class":"chromium","workspace":{"id":1,"name":"1"}}]' ;;
+*) exit 1 ;;
+esac
+"#,
+    );
+    fs::create_dir(dir.0.join("dotfiles")).unwrap();
+    dir.write("dotfiles/real.toml", SLOT);
+    // Two hops, with relative targets as stow creates them.
+    std::os::unix::fs::symlink("real.toml", dir.0.join("dotfiles/link.toml")).unwrap();
+    std::os::unix::fs::symlink("dotfiles/link.toml", dir.0.join("sets.toml")).unwrap();
+
+    let out = dir.run(&["capture", "new", "--workspace", "1"]);
+    assert!(out.status.success(), "{out:?}");
+    for link in ["sets.toml", "dotfiles/link.toml"] {
+        assert!(dir.0.join(link).is_symlink(), "{link} was replaced");
+    }
+    let saved = fs::read_to_string(dir.0.join("dotfiles/real.toml")).unwrap();
+    assert!(
+        saved.contains("\"demo\"") && saved.contains("\"new\""),
+        "{saved}"
+    );
+    // Backups stay beside the link, out of the dotfiles directory.
+    assert!(dir.0.join("sets.toml.bak.1").is_file());
+    assert_eq!(fs::read_dir(dir.0.join("dotfiles")).unwrap().count(), 2);
+}

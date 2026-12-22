@@ -90,6 +90,8 @@ pub fn run_home(
 
 struct HomeApp {
     cfg: AppConfig,
+    // The config as last read or written, used to notice edits made elsewhere.
+    saved_cfg: AppConfig,
     config_path: PathBuf,
     state_path: PathBuf,
     state: AppState,
@@ -311,6 +313,7 @@ const NUMERIC_INPUT_TIMEOUT_MS: u64 = 900;
 impl HomeApp {
     fn new(cfg: AppConfig, config_path: PathBuf, initial_selected_id: Option<String>) -> Self {
         let mut app = Self {
+            saved_cfg: cfg.clone(),
             cfg,
             config_path,
             state_path: default_state_path(),
@@ -333,10 +336,34 @@ impl HomeApp {
         app
     }
 
-    fn save(&self) -> Result<()> {
-        self.cfg
-            .save(&self.config_path)
-            .with_context(|| format!("failed to write config to {}", self.config_path.display()))
+    /// Save pending changes. If the file was edited elsewhere, drop them, load the
+    /// file and return `false`. Callers must stop there and keep any open dialog.
+    fn save(&mut self) -> Result<bool> {
+        if self.saved_cfg.matches_disk(&self.config_path)? {
+            self.cfg.save(&self.config_path).with_context(|| {
+                format!("failed to write config to {}", self.config_path.display())
+            })?;
+            self.saved_cfg = self.cfg.clone();
+            return Ok(true);
+        }
+
+        // Rows still index the config from before the pending change.
+        let selected = self
+            .selected_global_index()
+            .and_then(|idx| self.saved_cfg.worksets.get(idx))
+            .map(|ws| ws.id.clone());
+        let tab = self.current_tab_id().map(str::to_string);
+        let message = match AppConfig::read_only(&self.config_path) {
+            Ok(disk) => {
+                self.saved_cfg = disk;
+                "Config changed on disk and was reloaded. Try again."
+            }
+            Err(_) => "Not saved: the config on disk was changed and is invalid.",
+        };
+        self.cfg = self.saved_cfg.clone();
+        self.apply_tabs(tab, selected);
+        self.message = Some(message.into());
+        Ok(false)
     }
 
     fn event_loop(

@@ -511,6 +511,7 @@ pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan
         plan
     };
     let mut global_claimed: HashSet<String> = HashSet::new();
+    let mut missing = Vec::new();
 
     let run_result = (|| -> Result<()> {
         for (index, (entry, workspace_target)) in entries.iter().zip(targets).enumerate() {
@@ -553,7 +554,7 @@ pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan
 
             if let Some(layout) = &entry.layout {
                 println!("launching workset '{}' with layout...", entry.name);
-                run_layout(
+                let absent = run_layout(
                     layout,
                     entry,
                     effective_opts,
@@ -562,6 +563,11 @@ pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan
                     &mut global_claimed,
                 )
                 .with_context(|| format!("failed to launch layout (id: {})", entry.id))?;
+                missing.extend(
+                    absent
+                        .into_iter()
+                        .map(|slot| format!("{}, {slot}", workspace_target.label())),
+                );
             } else {
                 println!(
                     "launching workset '{}' (commands sequential)...",
@@ -581,6 +587,13 @@ pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan
                     apply_monitor_target(mon_spec, &workspace_target, effective_opts.verbose);
                 }
             }
+        }
+        if !missing.is_empty() {
+            bail!(
+                "launch finished, but {} window(s) did not appear in time\n  - {}",
+                missing.len(),
+                missing.join("\n  - ")
+            );
         }
         println!("Launch complete — {}", ws.name);
         Ok(())

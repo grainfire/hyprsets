@@ -106,7 +106,7 @@ Both checks leave the config untouched, even if the file is missing. The preview
 
 ### Launch behavior
 - **Layout runs:** Each split enforces its `direction` (`horizontal` → `preselect r`, `vertical` → `preselect d`) and applies `splitratio <val> exact`. After each window appears, HyprSets waits `150ms` to settle by default (or `wait_after_ms` if configured on the slot), while checking new windows against the slot being launched.
-- **Window matching** — Each layout slot and grouped tab gets a unique `HYPRSETS_LAUNCH_ID`. During launch, HyprSets checks that marker in the new process’s environment before moving a window from another workspace. Apps that open windows through an existing process or strip the marker can still match by class on the target workspace. If there is no unique match, the launch times out after 8 seconds. Set `match_class` for a slot whose application class differs from its command.
+- **Window matching** — Each layout slot and grouped tab gets a unique `HYPRSETS_LAUNCH_ID`. During launch, HyprSets checks that marker in the new process’s environment before moving a window from another workspace. Apps that open windows through an existing process or strip the marker can still match by class on the target workspace. If no unique match appears within 8 seconds (or the slot's `launch_timeout_ms`), HyprSets skips that window and launches the rest. The neighboring slot takes the free space, and grouped tabs of a missing first window are not launched. The run then lists the missing windows and exits with an error. Set `match_class` for a slot whose application class differs from its command.
 - **Sequential runs (no layout):** Executes `commands` in order with a `1s` pause between launches.
 - **Workspace & monitor targeting:** `workspace` accepts a numeric ID, workspace name (`name:dev` or `dev`), or `special[:name]` (empty uses the workspace active at launch). Optional `monitor` moves that workspace to a matching output by name or description substring.
 - **Existing windows prompt:**
@@ -192,7 +192,7 @@ The layout preview reads the loaded workset. The dry run queries Hyprland on dem
 - Last selected tab is saved atomically to `~/.config/hyprsets/state.toml`.
 
 ## Configuration
-Before replacing a changed config, HyprSets keeps up to five previous copies beside it. The newest is `hyprsets.toml.bak.1` and the oldest is `hyprsets.toml.bak.5`. For a custom config, these suffixes follow its filename. To restore a copy, close the editor and copy the backup over the config. Backups may contain private environment values and are saved with owner-only permissions. A split drag saves once on release. Idle sessions and tab selection do not rotate backups.
+Before replacing a changed config, HyprSets keeps up to five previous copies beside it. The newest is `hyprsets.toml.bak.1` and the oldest is `hyprsets.toml.bak.5`. For a custom config, these suffixes follow its filename. If the config is a symlink, saves update the file it points to and backups stay beside the link. If the file changes on disk while the home screen is open, HyprSets reloads it instead of overwriting it, and you can repeat your edit. To restore a copy, close the editor and copy the backup over the config. Backups may contain private environment values and are saved with owner-only permissions. A split drag saves once on release. Idle sessions and tab selection do not rotate backups.
 
 HyprSets writes a starter config automatically if missing. Minimal single-workspace example:
 ```toml
@@ -273,6 +273,7 @@ Configuration notes:
 - `[[workset.workspaces]]` lets one workset span multiple workspaces and monitors, each with its own `workspace`, `monitor`, `commands`, `cwd`, `env`, and `layout`.
 - `cwd` and `env` can be set per workset, workspace entry, or slot (more specific layers override defaults; `env` keys must be valid POSIX names `[A-Za-z_][A-Za-z0-9_]*` and are exported for compound commands).
 - `wait_after_ms` on a layout slot overrides the default `150ms` settle pause after its window appears.
+- `launch_timeout_ms` on a layout slot sets how long to wait for its window, and for each of its grouped tabs. The default is `8000`. Raise it for apps that start slowly at login.
 - Slot `command` strings are executed through Hyprland's `hl.dsp.exec_cmd`, so shell quoting applies.
 
 ### Per-window placement

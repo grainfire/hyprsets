@@ -220,7 +220,9 @@ impl HomeApp {
         let id = self.cfg.tabs[idx].id.clone();
         self.cfg.tabs.swap(idx, target as usize);
         self.message = Some("Tab order updated".into());
-        self.save()?;
+        if !self.save()? {
+            return Ok(());
+        }
         self.apply_tabs(Some(id), self.current_id());
         Ok(())
     }
@@ -248,7 +250,9 @@ impl HomeApp {
             include_unassigned: form.include_unassigned,
         });
         self.message = Some(format!("Tab added: {id}"));
-        self.save()?;
+        if !self.save()? {
+            return Ok(false);
+        }
         self.apply_tabs(Some(id.to_string()), self.current_id());
         Ok(true)
     }
@@ -265,7 +269,9 @@ impl HomeApp {
         };
         tab.label = label.to_string();
         self.message = Some("Tab renamed".into());
-        self.save()?;
+        if !self.save()? {
+            return Ok(false);
+        }
         self.apply_tabs(Some(form.tab_id.clone()), self.current_id());
         Ok(true)
     }
@@ -279,7 +285,9 @@ impl HomeApp {
         }
         self.message = Some(format!("Deleted tab: {tab_id}"));
         let selection = self.current_id();
-        self.save()?;
+        if !self.save()? {
+            return Ok(());
+        }
         self.apply_tabs(None, selection);
         Ok(())
     }
@@ -344,7 +352,9 @@ impl HomeApp {
             }
         }
         let preferred_tab = self.current_tab_id().map(str::to_string);
-        self.save()?;
+        if !self.save()? {
+            return Ok(());
+        }
         self.apply_tabs(preferred_tab, Some(state.workset_id.clone()));
         Ok(())
     }
@@ -426,6 +436,7 @@ mod tests {
 
     fn test_app(cfg: AppConfig) -> HomeApp {
         HomeApp {
+            saved_cfg: cfg.clone(),
             cfg,
             config_path: PathBuf::new(),
             state_path: PathBuf::new(),

@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 use crate::{
     config::{LayoutNode, WindowMode, WindowSlot},
@@ -40,6 +40,7 @@ fn transient_slot(command: &str) -> WindowSlot {
         cwd: None,
         env: HashMap::new(),
         wait_after_ms: None,
+        launch_timeout_ms: None,
         group: Vec::new(),
         match_class: None,
     }
@@ -379,7 +380,12 @@ fn select_new_client<'a>(
     if ambiguous { None } else { fallback }
 }
 
-fn launch_slot(exec: &str, slot: &WindowSlot, state: &LayoutRunState<'_>) -> Result<String> {
+/// Launch a window and wait for it. Returns `None` if it does not appear in time.
+fn launch_slot(
+    exec: &str,
+    slot: &WindowSlot,
+    state: &LayoutRunState<'_>,
+) -> Result<Option<String>> {
     let workspace = state.workspace;
     let workspace_target = state.workspace_target;
     let opts = state.opts;
@@ -392,7 +398,10 @@ fn launch_slot(exec: &str, slot: &WindowSlot, state: &LayoutRunState<'_>) -> Res
     )?;
     // Read each new process at most once during this bounded launch wait.
     let mut tagged = HashMap::new();
-    let deadline = Instant::now() + WINDOW_APPEAR_TIMEOUT;
+    let timeout = slot
+        .launch_timeout_ms
+        .map_or(WINDOW_APPEAR_TIMEOUT, Duration::from_millis);
+    let deadline = Instant::now() + timeout;
     let mut first_log = true;
     let label = workspace.label();
 
@@ -423,15 +432,15 @@ fn launch_slot(exec: &str, slot: &WindowSlot, state: &LayoutRunState<'_>) -> Res
                     })?;
                 let _ = hyprctl::focus_window(&addr);
             }
-            return Ok(addr);
+            return Ok(Some(addr));
         }
 
         if Instant::now() >= deadline {
-            bail!(
-                "{}: timed out after {:?} waiting for a matching window (check match_class)",
-                label,
-                WINDOW_APPEAR_TIMEOUT
+            eprintln!(
+                "warning: {label}: no matching window for '{}' after {timeout:?} (check match_class or raise launch_timeout_ms)",
+                slot.command
             );
+            return Ok(None);
         }
 
         if opts.verbose && first_log {
@@ -510,10 +519,13 @@ struct LayoutRunState<'a> {
     workspace_target: &'a WorkspaceTarget,
     launched: usize,
     total_slots: usize,
-    launched_slots: HashSet<u32>,
+    // Visited slots and their windows. `None` marks a window that never appeared.
+    launched_slots: HashMap<u32, Option<String>>,
+    missing: Vec<String>,
     claimed: &'a mut HashSet<String>,
 }
 
+/// Launch every slot and describe the windows that did not appear in time.
 pub(crate) fn run_layout(
     node: &LayoutNode,
     entry: &EffectiveWorkspace,
@@ -521,7 +533,7 @@ pub(crate) fn run_layout(
     workspace: &WorkspaceContext,
     workspace_target: &WorkspaceTarget,
     claimed: &mut HashSet<String>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let mut state = LayoutRunState {
         entry,
         opts,
@@ -529,7 +541,8 @@ pub(crate) fn run_layout(
         workspace_target,
         launched: 0,
         total_slots: count_slots(node),
-        launched_slots: HashSet::new(),
+        launched_slots: HashMap::new(),
+        missing: Vec::new(),
         claimed,
     };
 
@@ -538,7 +551,7 @@ pub(crate) fn run_layout(
     for root in tiles.iter().chain(&floats) {
         run_layout_inner(root, &mut state, &mut pending_ratio)?;
     }
-    Ok(())
+    Ok(state.missing)
 }
 
 fn run_layout_inner(
@@ -548,13 +561,25 @@ fn run_layout_inner(
 ) -> Result<Option<String>> {
     match node {
         LayoutNode::Leaf(slot) => {
-            if !state.launched_slots.insert(slot.slot_id) {
-                return Ok(active_address_on_workspace(state.workspace));
+            if let Some(addr) = state.launched_slots.get(&slot.slot_id) {
+                return Ok(addr.clone());
             }
             ensure_workspace_focus(state.workspace_target, state.opts.verbose)?;
 
             print!("[Slot {}/{}] ", state.launched + 1, state.total_slots);
             let anchor = acquire_slot_window(slot, state, pending_ratio)?;
+            state.launched_slots.insert(slot.slot_id, anchor.clone());
+            let Some(anchor) = anchor else {
+                let mut label = format!("slot #{}: {}", slot.slot_id, slot.command);
+                if !slot.group.is_empty() {
+                    label.push_str(&format!(
+                        " ({} grouped tab(s) not launched)",
+                        slot.group.len()
+                    ));
+                }
+                state.missing.push(label);
+                return Ok(None);
+            };
             if !slot.group.is_empty() {
                 attach_group_tabs(slot, &anchor, state)?;
             }
@@ -602,16 +627,16 @@ fn run_layout_inner(
                     (anchor, false)
                 }
             };
-            if let Some(addr) = left_anchor.clone() {
-                focus_window(
-                    addr,
-                    state.workspace,
-                    state.opts.verbose,
-                    state.workspace_target,
-                )?;
-            } else {
-                ensure_workspace_focus(state.workspace_target, state.opts.verbose)?;
-            }
+            let Some(left_anchor) = left_anchor else {
+                // Nothing to split, so the right side takes this node's whole area.
+                return run_layout_inner(&split.right, state, pending_ratio);
+            };
+            focus_window(
+                left_anchor.clone(),
+                state.workspace,
+                state.opts.verbose,
+                state.workspace_target,
+            )?;
             if state.opts.verbose {
                 println!(
                     " preselecting split direction: {}",
@@ -622,24 +647,18 @@ fn run_layout_inner(
                 eprintln!(" split preselect skipped: {err}");
             }
             let mut right_pending = Some(hypr_ratio);
-            let right_anchor = run_layout_inner(&split.right, state, &mut right_pending)?;
+            run_layout_inner(&split.right, state, &mut right_pending)?;
 
-            let remaining_left = if left_was_split {
-                if let Some(addr) = left_anchor.clone() {
-                    focus_window(
-                        addr,
-                        state.workspace,
-                        state.opts.verbose,
-                        state.workspace_target,
-                    )?;
-                } else {
-                    ensure_workspace_focus(state.workspace_target, state.opts.verbose)?;
-                }
-                run_layout_inner(&split.left, state, pending_ratio)?
-            } else {
-                None
-            };
-            Ok(left_anchor.or(right_anchor).or(remaining_left))
+            if left_was_split {
+                focus_window(
+                    left_anchor.clone(),
+                    state.workspace,
+                    state.opts.verbose,
+                    state.workspace_target,
+                )?;
+                run_layout_inner(&split.left, state, pending_ratio)?;
+            }
+            Ok(Some(left_anchor))
         }
     }
 }
@@ -648,7 +667,7 @@ fn acquire_slot_window(
     slot: &WindowSlot,
     state: &mut LayoutRunState<'_>,
     pending_ratio: &mut Option<f32>,
-) -> Result<String> {
+) -> Result<Option<String>> {
     if state.opts.reuse {
         let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
         if let Some(reused) = find_reusable_client(slot, &clients, state.claimed) {
@@ -685,7 +704,7 @@ fn acquire_slot_window(
             if let Some(ratio) = pending_ratio.take() {
                 apply_split_ratio(ratio, state.opts.verbose);
             }
-            return Ok(addr);
+            return Ok(Some(addr));
         }
     }
 
@@ -697,6 +716,9 @@ fn acquire_slot_window(
     let addr = launch_slot(&exec, slot, state)
         .with_context(|| format!("failed to launch slot #{}", slot.slot_id))?;
     state.launched += 1;
+    let Some(addr) = addr else {
+        return Ok(None);
+    };
     state.claimed.insert(addr.clone());
 
     if slot.placement.mode == WindowMode::Tiled {
@@ -712,7 +734,7 @@ fn acquire_slot_window(
         apply_split_ratio(ratio, state.opts.verbose);
     }
 
-    Ok(addr)
+    Ok(Some(addr))
 }
 
 fn attach_group_tabs(
@@ -746,7 +768,8 @@ fn attach_group_tabs(
 
     for (tab_idx, tab_cmd) in slot.group.iter().enumerate() {
         print!("[Group tab {}/{}] ", tab_idx + 1, slot.group.len());
-        let tab_slot = transient_slot(tab_cmd);
+        let mut tab_slot = transient_slot(tab_cmd);
+        tab_slot.launch_timeout_ms = slot.launch_timeout_ms;
         if state.opts.reuse {
             let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
             if let Some(reused) = find_reusable_client(&tab_slot, &clients, state.claimed) {
@@ -801,6 +824,14 @@ fn attach_group_tabs(
             })?;
         let tab_addr = launch_slot(&exec, &tab_slot, state)
             .with_context(|| format!("failed to launch slot #{} group[{tab_idx}]", slot.slot_id))?;
+        let Some(tab_addr) = tab_addr else {
+            state.missing.push(format!(
+                "slot #{} group tab {}: {tab_cmd}",
+                slot.slot_id,
+                tab_idx + 1
+            ));
+            continue;
+        };
         state.claimed.insert(tab_addr.clone());
 
         ensure_tab_grouped(
@@ -907,14 +938,7 @@ fn focus_window(
     Ok(())
 }
 
-fn active_address_on_workspace(workspace: &WorkspaceContext) -> Option<String> {
-    hyprctl::active_client()
-        .ok()
-        .flatten()
-        .filter(|c| workspace.matches(&c.workspace))
-        .map(|c| c.address)
-}
-
+// Launch the leftmost window of a subtree, moving right past any that never appear.
 fn run_left_anchor(
     node: &LayoutNode,
     state: &mut LayoutRunState<'_>,
@@ -922,7 +946,10 @@ fn run_left_anchor(
 ) -> Result<Option<String>> {
     match node {
         LayoutNode::Leaf(_) => run_layout_inner(node, state, pending_ratio),
-        LayoutNode::Split(split) => run_left_anchor(&split.left, state, pending_ratio),
+        LayoutNode::Split(split) => match run_left_anchor(&split.left, state, pending_ratio)? {
+            Some(anchor) => Ok(Some(anchor)),
+            None => run_left_anchor(&split.right, state, pending_ratio),
+        },
     }
 }
 
@@ -940,6 +967,7 @@ mod tests {
             cwd: None,
             env: Default::default(),
             wait_after_ms: None,
+            launch_timeout_ms: None,
             group: Vec::new(),
             match_class: None,
         }

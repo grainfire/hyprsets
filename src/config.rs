@@ -106,6 +106,8 @@ pub struct WindowSlot {
     pub env: HashMap<String, String>,
     #[serde(default)]
     pub wait_after_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub group: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -257,6 +259,22 @@ impl AppConfig {
         Ok(cfg)
     }
 
+    /// Whether the file still holds these settings. A missing file has nothing to
+    /// lose, so it counts as matching. An unreadable or invalid one does not.
+    pub fn matches_disk(&self, path: &Path) -> Result<bool> {
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(true),
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to read {}", path.display()));
+            }
+        };
+        let Ok(disk) = toml::from_str::<Self>(&raw) else {
+            return Ok(false);
+        };
+        Ok(toml::Value::try_from(&disk)? == toml::Value::try_from(self)?)
+    }
+
     pub fn save(&self, path: &Path) -> Result<()> {
         self.ensure_parent(path)?;
         let serialized = toml::to_string_pretty(self).context("failed to serialize config")?;
@@ -301,6 +319,7 @@ impl AppConfig {
                 cwd: None,
                 env: HashMap::new(),
                 wait_after_ms: None,
+                launch_timeout_ms: None,
                 group: Vec::new(),
                 match_class: None,
             })),
@@ -313,6 +332,7 @@ impl AppConfig {
                 cwd: None,
                 env: HashMap::new(),
                 wait_after_ms: None,
+                launch_timeout_ms: None,
                 group: Vec::new(),
                 match_class: None,
             })),
@@ -418,8 +438,25 @@ fn backup_config(path: &Path, previous: &[u8]) -> Result<()> {
     write_atomic(&backup(1), previous)
 }
 
+// Renaming over a symlink would replace the link, so find the file it points to.
+// Unlike canonicalize, this also works when that file does not exist yet.
+fn follow_symlinks(path: &Path) -> Result<PathBuf> {
+    let mut resolved = path.to_path_buf();
+    for _ in 0..40 {
+        let Ok(target) = fs::read_link(&resolved) else {
+            return Ok(resolved);
+        };
+        resolved = match resolved.parent() {
+            Some(parent) => parent.join(target),
+            None => target,
+        };
+    }
+    bail!("too many levels of symlinks: {}", path.display())
+}
+
 pub(crate) fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let path = &follow_symlinks(path)?;
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -465,6 +502,24 @@ mod tests {
         fs::create_dir(backup_path(&path, 1)).unwrap();
         assert!(AppConfig::default_template().save(&path).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn write_atomic_creates_the_target_of_a_dangling_symlink_and_rejects_loops() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("hyprsets-link-{}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        let link = dir.join("link.toml");
+        symlink("real.toml", &link).unwrap();
+        write_atomic(&link, "saved").unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(fs::read_to_string(dir.join("real.toml")).unwrap(), "saved");
+
+        let cycle = dir.join("cycle.toml");
+        symlink("cycle.toml", &cycle).unwrap();
+        assert!(write_atomic(&cycle, "lost").is_err());
+        assert!(cycle.is_symlink());
         fs::remove_dir_all(dir).unwrap();
     }
 

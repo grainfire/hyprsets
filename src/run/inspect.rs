@@ -141,6 +141,9 @@ fn check_layout(
             if let Err(err) = slot.placement.validate() {
                 errors.push(format!("{at}: {err}"));
             }
+            if slot.launch_timeout_ms == Some(0) {
+                errors.push(format!("{at}: launch_timeout_ms must be positive"));
+            }
             if !ids.insert(slot.slot_id) {
                 errors.push(format!("{at}: duplicate slot id"));
             }

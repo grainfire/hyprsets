@@ -29,6 +29,7 @@ fn command_preview(commands: &[String], first: u32, direction: SplitDirection) -
             cwd: None,
             env: Default::default(),
             wait_after_ms: None,
+            launch_timeout_ms: None,
             group: Vec::new(),
             match_class: None,
         });
@@ -127,6 +128,7 @@ pub(super) fn replace_leaf_with_split(
                 cwd: None,
                 env: Default::default(),
                 wait_after_ms: None,
+                launch_timeout_ms: None,
                 group: Vec::new(),
                 match_class: None,
             });
@@ -356,6 +358,7 @@ mod tests {
             cwd: None,
             env: Default::default(),
             wait_after_ms: None,
+            launch_timeout_ms: None,
             group: Vec::new(),
             match_class: None,
         })
@@ -449,6 +452,7 @@ mod tests {
             cwd: None,
             env: Default::default(),
             wait_after_ms: None,
+            launch_timeout_ms: None,
             group: Vec::new(),
             match_class: None,
         };

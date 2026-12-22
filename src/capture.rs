@@ -672,6 +672,7 @@ fn captured_leaf(tile: &CapturedTile, next_id: &mut u32, placement: Placement) -
         cwd: tile.cwd.clone(),
         env: HashMap::new(),
         wait_after_ms: None,
+        launch_timeout_ms: None,
         group: tile.group.clone(),
         match_class: tile.match_class.clone(),
     })

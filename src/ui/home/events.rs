@@ -649,6 +649,7 @@ mod tests {
             worksets,
         };
         HomeApp {
+            saved_cfg: cfg.clone(),
             cfg,
             config_path: PathBuf::new(),
             state_path: PathBuf::new(),
@@ -1038,5 +1039,122 @@ mod tests {
         assert!(screen(&mut app, 80, 16).1.contains("changed on disk"));
         assert_eq!(fs::read(&app.config_path).unwrap(), original);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A home screen whose config was saved to a temp dir and then edited elsewhere.
+    fn externally_edited_fixture() -> (HomeApp, std::path::PathBuf) {
+        let mut app = home_fixture();
+        let dir = std::env::temp_dir().join(format!("hyprsets-home-{}", rand::random::<u64>()));
+        app.config_path = dir.join("test.toml");
+        app.state_path = dir.join("state.toml");
+        app.cfg.tabs = vec![TabConfig {
+            id: "work".into(),
+            label: "Work".into(),
+            worksets: vec!["inbox".into()],
+            include_unassigned: false,
+        }];
+        app.saved_cfg = app.cfg.clone();
+        app.tabs = app.build_tabs().0;
+        app.cfg.save(&app.config_path).unwrap();
+
+        let mut external = app.cfg.clone();
+        external.worksets[1].name = "Renamed elsewhere".into();
+        external.worksets.insert(0, sample_workset("external"));
+        external.save(&app.config_path).unwrap();
+        (app, dir)
+    }
+
+    #[test]
+    fn home_edits_never_overwrite_changes_made_elsewhere() {
+        type Edit = fn(&mut HomeApp);
+        let edits: [(&str, Edit); 7] = [
+            ("delete", |app| {
+                let ui = UiMeta::default();
+                app.handle_key(key(KeyCode::Char('d')), &ui).unwrap();
+                app.handle_key(key(KeyCode::Char('y')), &ui).unwrap();
+            }),
+            ("duplicate", |app| app.clone_selected().unwrap()),
+            ("reorder", |app| app.move_workset(1, 10).unwrap()),
+            ("rename tab", |app| {
+                let form = super::super::TabRenameState {
+                    tab_id: "work".into(),
+                    label: "Mine".into(),
+                };
+                assert!(!app.rename_tab(&form).unwrap());
+            }),
+            ("create tab", |app| {
+                let form = super::super::TabForm {
+                    id: "mine".into(),
+                    label: "Mine".into(),
+                    include_unassigned: false,
+                    focus: TabFormField::Label,
+                };
+                assert!(!app.create_tab(&form).unwrap());
+            }),
+            ("delete tab", |app| app.delete_tab("work").unwrap()),
+            ("assign tab", |app| {
+                let state = super::super::TabAssignState {
+                    workset_id: "meet".into(),
+                    cursor: 0,
+                    memberships: vec![],
+                };
+                app.apply_tab_assignment(&state).unwrap();
+            }),
+        ];
+        for (name, edit) in edits {
+            let (mut app, dir) = externally_edited_fixture();
+            let on_disk = std::fs::read(&app.config_path).unwrap();
+            edit(&mut app);
+            assert_eq!(std::fs::read(&app.config_path).unwrap(), on_disk, "{name}");
+            // The reload shifts rows, but the same workset stays selected.
+            assert_eq!(app.current_id().as_deref(), Some("meet"), "{name}");
+            let text = screen(&mut app, 110, 20).1;
+            assert!(
+                text.contains("changed on disk") && text.contains("Renamed elsewhere"),
+                "{name}: {text}"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn retry_after_reload_keeps_both_changes() {
+        let (mut app, dir) = externally_edited_fixture();
+        let form = super::super::NewDialogState {
+            id: "mine".into(),
+            name: "Mine".into(),
+            desc: String::new(),
+            selected_tab: None,
+            focus: DialogField::Name,
+        };
+        app.mode = Mode::NewDialog(form);
+        let ui = UiMeta::default();
+        app.handle_key(key(KeyCode::Enter), &ui).unwrap();
+        assert!(matches!(&app.mode, Mode::NewDialog(form) if form.id == "mine"));
+        assert!(screen(&mut app, 110, 24).1.contains("changed on disk"));
+
+        app.handle_key(key(KeyCode::Enter), &ui).unwrap();
+        assert!(matches!(app.mode, Mode::Normal));
+        app.clone_selected().unwrap(); // Our own save is not an outside change.
+        let saved = AppConfig::read_only(&app.config_path).unwrap();
+        let ids: Vec<_> = saved.worksets.iter().map(|ws| ws.id.as_str()).collect();
+        assert_eq!(ids[..4], ["external", "meet", "inbox", "mine"]);
+        assert_eq!(ids.len(), 5);
+        assert_eq!(saved.worksets[2].name, "Renamed elsewhere");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_config_on_disk_is_left_alone() {
+        let (mut app, dir) = externally_edited_fixture();
+        std::fs::write(&app.config_path, "[[workset]\nhalf an edit").unwrap();
+        app.clone_selected().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&app.config_path).unwrap(),
+            "[[workset]\nhalf an edit"
+        );
+        assert_eq!(app.cfg.worksets.len(), 2);
+        assert!(app.message.as_deref().unwrap().contains("Not saved"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

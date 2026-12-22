@@ -60,9 +60,11 @@ impl HomeApp {
         let removed = self.cfg.worksets.remove(global_idx);
         self.remove_workset_from_tabs(&removed.id);
         self.message = Some(format!("Deleted: {}", removed.name));
+        if !self.save()? {
+            return Ok(());
+        }
         self.table_state.select(None);
         self.scroll = 0;
-        self.save()?;
         let current_tab = self.current_tab_id().map(str::to_string);
         self.apply_tabs(current_tab, next_selection);
         Ok(())
@@ -81,7 +83,9 @@ impl HomeApp {
         new_ws.name = format!("{} (copy)", ws.name);
         self.cfg.worksets.push(new_ws);
         self.message = Some(format!("Duplicated: {}", new_id));
-        self.save()?;
+        if !self.save()? {
+            return Ok(());
+        }
         let tab_id = self.current_tab_id().map(str::to_string);
         self.apply_tabs(tab_id, Some(new_id));
         Ok(())
@@ -119,7 +123,9 @@ impl HomeApp {
             self.reorder_in_tab(selected_idx, target as usize, &tab)?;
         }
 
-        self.save()?;
+        if !self.save()? {
+            return Ok(());
+        }
         let tab_id = self.current_tab_id().map(str::to_string);
         self.apply_tabs(tab_id, selected_id);
         Ok(())
@@ -176,7 +182,9 @@ impl HomeApp {
                 self.message = Some(format!("Added: {}", id));
             }
         }
-        self.save()?;
+        if !self.save()? {
+            return Ok(false);
+        }
         let tab_id = self.current_tab_id().map(str::to_string);
         self.apply_tabs(tab_id, Some(id.to_string()));
         Ok(true)
@@ -242,7 +250,9 @@ impl HomeApp {
 
         self.cfg.worksets.push(res.workset);
         self.assign_workset_to_tab(&captured_id, form.selected_tab.as_deref());
-        self.save()?;
+        if !self.save()? {
+            return Ok(false);
+        }
         let tab_id = self.current_tab_id().map(str::to_string);
         self.apply_tabs(tab_id, Some(captured_id));
 

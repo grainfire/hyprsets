@@ -280,6 +280,7 @@ impl HomeApp {
                 Esc => self.mode = Mode::Normal,
                 Enter => match s.save(&self.cfg, &self.config_path) {
                     Ok(updated) => {
+                        self.saved_cfg = updated.clone();
                         self.cfg = updated;
                         self.message = Some("Launch settings saved".into());
                         self.mode = Mode::Normal;

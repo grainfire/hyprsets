@@ -122,6 +122,7 @@ mod tests {
             cwd: None,
             env: Default::default(),
             wait_after_ms: None,
+            launch_timeout_ms: None,
             group: Vec::new(),
             match_class: None,
         })
