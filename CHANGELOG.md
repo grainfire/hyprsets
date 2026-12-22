@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-21
+### Added
+- Set `launch_timeout_ms` on a layout slot to change how long HyprSets waits for its window and grouped tabs. The default is still 8 seconds.
+
+### Fixed
+- Continue with the remaining slots, tabs and workspaces when a window does not appear in time. The run lists the missing windows at the end and exits with an error.
+- Keep a symlinked config as a symlink and update the file it points to.
+- Reload the config instead of overwriting it when it changed on disk while the home screen was open.
+
 ## [0.5.1] - 2026-12-21
 ### Added
 - Set each layout slot to default, tiled or floating. Press `f` or click **Placement** in the editor, or use the `mode`, `width`, `height`, `x` and `y` fields in the config.
