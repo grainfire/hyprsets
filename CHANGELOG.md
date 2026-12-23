@@ -3,6 +3,8 @@
 All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
+
+## [0.6.0] - 2026-12-22
 ### Added
 - Recognise windows that HyprSets launched, using Hyprland window tags. `--reuse` now works for terminals without `match_class` and returns several windows of one app to their own slots.
 
