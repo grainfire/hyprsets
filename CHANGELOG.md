@@ -3,6 +3,8 @@
 All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
+
+## [0.5.3] - 2026-12-22
 ### Added
 - Undo changes in the layout editor with `u`.
 - Report setting names that HyprSets does not recognise, such as typos. `hyprsets validate` lists them as errors, and launches, captures and the home screen warn about them.
