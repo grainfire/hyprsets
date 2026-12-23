@@ -19,6 +19,7 @@ use super::{
         EffectiveWorkspace, RunOptions, WorkspaceContext, WorkspaceTarget, ensure_workspace_focus,
     },
     build_exec_command,
+    plan::{LaunchPlan, SlotKey},
 };
 
 const GENERIC_TERMINALS: &[&str] = &[
@@ -232,21 +233,10 @@ pub(crate) fn find_reusable_client<'a>(
     })
 }
 
-pub(crate) fn collect_reusable_addresses(
-    entry: &EffectiveWorkspace,
-    clients: &[Client],
-    reserved: &mut HashSet<String>,
-) {
-    visit_commands(entry, &mut |slot, _| {
-        if let Some(client) = find_reusable_client(slot, clients, reserved) {
-            reserved.insert(client.address.clone());
-        }
-    });
-}
-
+/// Visit each window's command in launch order, with its tab number (0 for the slot itself).
 pub(super) fn visit_commands(
     entry: &EffectiveWorkspace,
-    visit: &mut impl FnMut(&WindowSlot, Option<usize>),
+    visit: &mut impl FnMut(&WindowSlot, usize),
 ) {
     if let Some(layout) = &entry.layout {
         let (tiles, floats) = layout.partition_windows();
@@ -254,30 +244,29 @@ pub(super) fn visit_commands(
             visit_slots(node, false, visit);
         }
     } else {
-        for cmd in &entry.commands {
-            visit(&transient_slot(cmd), None);
+        for (i, cmd) in entry.commands.iter().enumerate() {
+            let mut slot = transient_slot(cmd);
+            slot.slot_id = i as u32;
+            visit(&slot, 0);
         }
     }
 }
 
 // Match run_layout_inner: launch the leftmost anchor, then the right
 // subtree, then the rest of the left subtree. Reuse depends on this order.
-fn visit_slots(
-    node: &LayoutNode,
-    skip_anchor: bool,
-    visit: &mut impl FnMut(&WindowSlot, Option<usize>),
-) {
+fn visit_slots(node: &LayoutNode, skip_anchor: bool, visit: &mut impl FnMut(&WindowSlot, usize)) {
     if !skip_anchor {
         let mut anchor = node;
         while let LayoutNode::Split(split) = anchor {
             anchor = &split.left;
         }
         if let LayoutNode::Leaf(slot) = anchor {
-            visit(slot, None);
+            visit(slot, 0);
             for (i, cmd) in slot.group.iter().enumerate() {
                 let mut tab = transient_slot(cmd);
+                tab.slot_id = slot.slot_id;
                 tab.cwd = slot.cwd.clone();
-                visit(&tab, Some(i + 1));
+                visit(&tab, i + 1);
             }
         }
     }
@@ -303,12 +292,21 @@ pub(crate) fn relative_direction_toward(from: &Client, to: &Client) -> &'static 
     }
 }
 
-fn exec_on_target(exec: &str, workspace_target: &WorkspaceTarget, silent: bool) -> Result<()> {
-    if workspace_target.is_special() && !silent {
-        hyprctl::exec_cmd(exec)
+fn exec_on_target(
+    exec: &str,
+    workspace_target: &WorkspaceTarget,
+    silent: bool,
+    rule: Option<(&'static str, String)>,
+) -> Result<()> {
+    let spec = workspace_target.hypr_rule_spec();
+    let workspace = if silent {
+        Some(("workspace", format!("{spec} silent")))
     } else {
-        hyprctl::exec_cmd_on_workspace(exec, &workspace_target.hypr_rule_spec(), silent)
-    }
+        // A visible special workspace already has focus.
+        (!workspace_target.is_special()).then_some(("workspace", spec))
+    };
+    let rules: Vec<_> = workspace.into_iter().chain(rule).collect();
+    hyprctl::exec_cmd(exec, &rules)
 }
 
 // Single-instance applications can open windows in an older process.
@@ -384,17 +382,21 @@ fn select_new_client<'a>(
 fn launch_slot(
     exec: &str,
     slot: &WindowSlot,
+    key: SlotKey,
     state: &LayoutRunState<'_>,
 ) -> Result<Option<String>> {
     let workspace = state.workspace;
     let workspace_target = state.workspace_target;
     let opts = state.opts;
+    let is_tab = key.2 > 0;
     let known = hyprctl::clients()?.into_iter().map(|c| c.address).collect();
     let marker = format!("HYPRSETS_LAUNCH_ID={:032x}", rand::random::<u128>());
     exec_on_target(
         &format!("export {marker} && {exec}"),
         workspace_target,
         opts.silent,
+        // Keep slots out of a neighbour's tab group. Only tabs belong there.
+        (!is_tab).then(|| ("group", "barred".into())),
     )?;
     // Read each new process at most once during this bounded launch wait.
     let mut tagged = HashMap::new();
@@ -415,7 +417,17 @@ fn launch_slot(
                     })
                 })
         }) {
+            hyprctl::assign_slot_tag(new_client, state.plan.tag(key));
             let addr = new_client.address.clone();
+            // Launch rules do not reach windows opened by an app that was already running.
+            if !is_tab
+                && new_client.grouped.len() > 1
+                && let Err(err) = hyprctl::move_window_out_of_group(&addr)
+            {
+                eprintln!(
+                    "warning: failed to move window {addr} out of its neighbour's group: {err}"
+                );
+            }
             if !workspace.matches(&new_client.workspace) {
                 if opts.verbose {
                     println!(
@@ -458,12 +470,13 @@ fn launch_slot(
 }
 
 pub(crate) fn run_commands(
-    entry: &EffectiveWorkspace,
+    plan: &LaunchPlan,
+    index: usize,
     opts: RunOptions,
     workspace: &WorkspaceContext,
-    workspace_target: &WorkspaceTarget,
-    claimed: &mut HashSet<String>,
 ) -> Result<()> {
+    let entry = &plan.entries[index];
+    let workspace_target = &plan.targets[index];
     let cmds = &entry.commands;
     if cmds.is_empty() {
         println!("no commands to run");
@@ -472,26 +485,23 @@ pub(crate) fn run_commands(
 
     for (idx, cmd) in cmds.iter().enumerate() {
         print!("[Command {}/{}] ", idx + 1, cmds.len());
-        if opts.reuse {
-            let slot = transient_slot(cmd);
-            let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
-            if let Some(reused) = find_reusable_client(&slot, &clients, claimed) {
-                let addr = reused.address.clone();
-                claimed.insert(addr.clone());
-                println!(" reuse: {cmd} -> {} ({addr})", reused.class);
-                if !workspace.matches(&reused.workspace) {
-                    hyprctl::move_window_to_workspace(
-                        &addr,
-                        &workspace_target.hypr_rule_spec(),
-                        !opts.silent,
-                    )
-                    .with_context(|| format!("failed to move reused window {addr}"))?;
-                }
-                if !opts.silent {
-                    let _ = hyprctl::focus_window(&addr);
-                }
-                continue;
+        let key = (index, idx as u32, 0);
+        if let Some(reused) = plan.reusable(key)? {
+            let addr = &reused.address;
+            println!(" reuse: {cmd} -> {} ({addr})", reused.class);
+            hyprctl::assign_slot_tag(&reused, plan.tag(key));
+            if !workspace.matches(&reused.workspace) {
+                hyprctl::move_window_to_workspace(
+                    addr,
+                    &workspace_target.hypr_rule_spec(),
+                    !opts.silent,
+                )
+                .with_context(|| format!("failed to move reused window {addr}"))?;
             }
+            if !opts.silent {
+                let _ = hyprctl::focus_window(addr);
+            }
+            continue;
         }
 
         if !opts.silent {
@@ -505,8 +515,14 @@ pub(crate) fn run_commands(
         }
         let exec = build_exec_command(cmd, entry.cwd.as_deref(), [&entry.env])
             .with_context(|| format!("invalid exec configuration for command: {cmd}"))?;
-        exec_on_target(&exec, workspace_target, opts.silent)
-            .with_context(|| format!("failed to exec command: {cmd}"))?;
+        // This does not wait for the window, so let a launch rule tag it.
+        exec_on_target(
+            &exec,
+            workspace_target,
+            opts.silent,
+            Some(("tag", format!("+{}", plan.tag(key)))),
+        )
+        .with_context(|| format!("failed to exec command: {cmd}"))?;
         if idx + 1 < cmds.len() {
             println!(
                 " waiting {} before next command...",
@@ -519,6 +535,8 @@ pub(crate) fn run_commands(
 }
 
 struct LayoutRunState<'a> {
+    plan: &'a LaunchPlan,
+    index: usize,
     entry: &'a EffectiveWorkspace,
     opts: RunOptions,
     focus: bool,
@@ -529,29 +547,28 @@ struct LayoutRunState<'a> {
     // Visited slots and their windows. `None` marks a window that never appeared.
     launched_slots: HashMap<u32, Option<String>>,
     missing: Vec<String>,
-    claimed: &'a mut HashSet<String>,
 }
 
 /// Launch every slot and describe the windows that did not appear in time.
 pub(crate) fn run_layout(
     node: &LayoutNode,
-    entry: &EffectiveWorkspace,
+    plan: &LaunchPlan,
+    index: usize,
     opts: RunOptions,
     workspace: &WorkspaceContext,
-    workspace_target: &WorkspaceTarget,
-    claimed: &mut HashSet<String>,
 ) -> Result<Vec<String>> {
     let mut state = LayoutRunState {
-        entry,
+        plan,
+        index,
+        entry: &plan.entries[index],
         opts,
         focus: !opts.silent || node.needs_focus(),
         workspace,
-        workspace_target,
+        workspace_target: &plan.targets[index],
         launched: 0,
         total_slots: count_slots(node),
         launched_slots: HashMap::new(),
         missing: Vec::new(),
-        claimed,
     };
 
     let mut pending_ratio = None;
@@ -678,46 +695,44 @@ fn acquire_slot_window(
     state: &mut LayoutRunState<'_>,
     pending_ratio: &mut Option<f32>,
 ) -> Result<Option<String>> {
-    if state.opts.reuse {
-        let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
-        if let Some(reused) = find_reusable_client(slot, &clients, state.claimed) {
-            let addr = reused.address.clone();
-            println!(
-                " slot #{} reuse: {} -> {} ({addr})",
-                slot.slot_id, slot.command, reused.class
-            );
-            state.claimed.insert(addr.clone());
-            state.launched += 1;
+    let key = (state.index, slot.slot_id, 0);
+    if let Some(reused) = state.plan.reusable(key)? {
+        let addr = reused.address.clone();
+        println!(
+            " slot #{} reuse: {} -> {} ({addr})",
+            slot.slot_id, slot.command, reused.class
+        );
+        hyprctl::assign_slot_tag(&reused, state.plan.tag(key));
+        state.launched += 1;
 
-            if !state.workspace.matches(&reused.workspace) {
-                hyprctl::move_window_to_workspace(
-                    &addr,
-                    &state.workspace_target.hypr_rule_spec(),
-                    state.focus,
+        if !state.workspace.matches(&reused.workspace) {
+            hyprctl::move_window_to_workspace(
+                &addr,
+                &state.workspace_target.hypr_rule_spec(),
+                state.focus,
+            )
+            .with_context(|| {
+                format!(
+                    "failed to move reused window {addr} for slot #{}",
+                    slot.slot_id
                 )
-                .with_context(|| {
-                    format!(
-                        "failed to move reused window {addr} for slot #{}",
-                        slot.slot_id
-                    )
-                })?;
-            }
-            if state.focus {
-                focus_window(
-                    addr.clone(),
-                    state.workspace,
-                    state.opts.verbose,
-                    state.workspace_target,
-                )?;
-            }
-            if slot.placement.mode == WindowMode::Tiled {
-                hyprctl::apply_placement(&addr, slot.placement)?;
-            }
-            if let Some(ratio) = pending_ratio.take() {
-                apply_split_ratio(ratio, state.opts.verbose);
-            }
-            return Ok(Some(addr));
+            })?;
         }
+        if state.focus {
+            focus_window(
+                addr.clone(),
+                state.workspace,
+                state.opts.verbose,
+                state.workspace_target,
+            )?;
+        }
+        if slot.placement.mode == WindowMode::Tiled {
+            hyprctl::apply_placement(&addr, slot.placement)?;
+        }
+        if let Some(ratio) = pending_ratio.take() {
+            apply_split_ratio(ratio, state.opts.verbose);
+        }
+        return Ok(Some(addr));
     }
 
     println!(" slot #{} exec: {}", slot.slot_id, slot.command);
@@ -725,13 +740,12 @@ fn acquire_slot_window(
     let cwd = slot.cwd.as_deref().or(state.entry.cwd.as_deref());
     let exec = build_exec_command(&slot.command, cwd, [&state.entry.env, &slot.env])
         .with_context(|| format!("invalid exec configuration for slot #{}", slot.slot_id))?;
-    let addr = launch_slot(&exec, slot, state)
+    let addr = launch_slot(&exec, slot, key, state)
         .with_context(|| format!("failed to launch slot #{}", slot.slot_id))?;
     state.launched += 1;
     let Some(addr) = addr else {
         return Ok(None);
     };
-    state.claimed.insert(addr.clone());
 
     if slot.placement.mode == WindowMode::Tiled {
         hyprctl::apply_placement(&addr, slot.placement)?;
@@ -782,37 +796,35 @@ fn attach_group_tabs(
         print!("[Group tab {}/{}] ", tab_idx + 1, slot.group.len());
         let mut tab_slot = transient_slot(tab_cmd);
         tab_slot.launch_timeout_ms = slot.launch_timeout_ms;
-        if state.opts.reuse {
-            let clients = hyprctl::clients().context("failed to list Hyprland clients")?;
-            if let Some(reused) = find_reusable_client(&tab_slot, &clients, state.claimed) {
-                let tab_addr = reused.address.clone();
-                println!(
-                    " slot #{} group[{}] reuse: {} -> {} ({tab_addr})",
-                    slot.slot_id, tab_idx, tab_cmd, reused.class
-                );
-                state.claimed.insert(tab_addr.clone());
-                if !state.workspace.matches(&reused.workspace) {
-                    hyprctl::move_window_to_workspace(
-                        &tab_addr,
-                        &state.workspace_target.hypr_rule_spec(),
-                        true,
+        let key = (state.index, slot.slot_id, tab_idx + 1);
+        if let Some(reused) = state.plan.reusable(key)? {
+            let tab_addr = &reused.address;
+            println!(
+                " slot #{} group[{}] reuse: {} -> {} ({tab_addr})",
+                slot.slot_id, tab_idx, tab_cmd, reused.class
+            );
+            hyprctl::assign_slot_tag(&reused, state.plan.tag(key));
+            if !state.workspace.matches(&reused.workspace) {
+                hyprctl::move_window_to_workspace(
+                    tab_addr,
+                    &state.workspace_target.hypr_rule_spec(),
+                    true,
+                )
+                .with_context(|| {
+                    format!(
+                        "failed to move reused group window {tab_addr} for slot #{}",
+                        slot.slot_id
                     )
-                    .with_context(|| {
-                        format!(
-                            "failed to move reused group window {tab_addr} for slot #{}",
-                            slot.slot_id
-                        )
-                    })?;
-                }
-                ensure_tab_grouped(
-                    &tab_addr,
-                    anchor_addr,
-                    state.workspace,
-                    state.workspace_target,
-                    state.opts.verbose,
-                )?;
-                continue;
+                })?;
             }
+            ensure_tab_grouped(
+                tab_addr,
+                anchor_addr,
+                state.workspace,
+                state.workspace_target,
+                state.opts.verbose,
+            )?;
+            continue;
         }
 
         focus_window(
@@ -834,7 +846,7 @@ fn attach_group_tabs(
                     slot.slot_id
                 )
             })?;
-        let tab_addr = launch_slot(&exec, &tab_slot, state)
+        let tab_addr = launch_slot(&exec, &tab_slot, key, state)
             .with_context(|| format!("failed to launch slot #{} group[{tab_idx}]", slot.slot_id))?;
         let Some(tab_addr) = tab_addr else {
             state.missing.push(format!(
@@ -844,7 +856,6 @@ fn attach_group_tabs(
             ));
             continue;
         };
-        state.claimed.insert(tab_addr.clone());
 
         ensure_tab_grouped(
             &tab_addr,
@@ -1155,10 +1166,7 @@ mod tests {
         assert_eq!(relative_direction_toward(&anchor, &below_anchor), "d");
     }
 
-    #[test]
-    fn collect_reusable_addresses_preserves_layout_and_group_matches() {
-        let mut slot = sample_slot(1, "code -n ~/ws");
-        slot.group = vec!["firefox".into()];
+    fn plan(slot: WindowSlot, clients: &[Client]) -> LaunchPlan {
         let entry = EffectiveWorkspace {
             id: "dev".into(),
             name: "Dev".into(),
@@ -1169,16 +1177,52 @@ mod tests {
             env: HashMap::new(),
             layout: Some(LayoutNode::Leaf(slot)),
         };
-        let clients = vec![
+        let target = WorkspaceTarget::from_raw("2");
+        LaunchPlan::build(vec![entry], vec![target], clients.to_vec(), true).unwrap()
+    }
+
+    #[test]
+    fn plan_matches_slots_and_grouped_tabs_by_class() {
+        let mut slot = sample_slot(1, "code -n ~/ws");
+        slot.group = vec!["firefox".into()];
+        let clients = [
             sample_client("0x1", "Code", "code"),
             sample_client("0x2", "firefox", "firefox"),
             sample_client("0x3", "kitty", "kitty"),
         ];
-        let mut preserved = HashSet::new();
-        collect_reusable_addresses(&entry, &clients, &mut preserved);
-        assert!(preserved.contains("0x1"));
-        assert!(preserved.contains("0x2"));
-        assert!(!preserved.contains("0x3"));
+        let plan = plan(slot, &clients);
+        assert_eq!(plan.matched((0, 1, 0)).unwrap().address, "0x1");
+        assert_eq!(plan.matched((0, 1, 1)).unwrap().address, "0x2");
+    }
+
+    #[test]
+    fn plan_prefers_tagged_windows_then_unowned_ones() {
+        let slot = sample_slot(1, "firefox");
+        let tag = plan(slot.clone(), &[]).tag((0, 1, 0)).to_string();
+        // Windows stay tagged across upgrades, so this value must never change.
+        assert_eq!(tag, "hyprsets:844d23421635dbce");
+        let matched = |clients: &[Client]| {
+            let plan = plan(slot.clone(), clients);
+            plan.matched((0, 1, 0)).map(|c| c.address.clone())
+        };
+        let mut clients = vec![
+            sample_client("other-slot", "firefox", ""),
+            sample_client("unowned", "firefox", ""),
+            sample_client("ours", "renamed", ""),
+            sample_client("ours-here", "renamed", ""),
+        ];
+        clients[0].tags = vec!["hyprsets:ffff*".into()];
+        clients[2].tags = vec![format!("{tag}*")];
+        clients[3].tags = vec!["mine".into(), tag.clone()];
+        clients[3].workspace.id = 2;
+        for expected in ["ours-here", "ours", "unowned", "other-slot"] {
+            assert_eq!(matched(&clients).as_deref(), Some(expected));
+            clients.retain(|c| c.address != expected);
+        }
+
+        let mut edited = slot.clone();
+        edited.cwd = Some("/tmp".into());
+        assert_ne!(plan(edited, &[]).tag((0, 1, 0)), tag);
     }
 
     #[test]

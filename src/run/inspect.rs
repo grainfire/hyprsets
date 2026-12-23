@@ -1,11 +1,11 @@
 //! On-demand inspection. Never enter the launch lock, dispatch or config initialization paths.
 use super::{
     CleanPolicy, RunOptions,
-    actions_layout::{find_reusable_client, is_env_assignment, tokenize_command, visit_commands},
+    actions_layout::{is_env_assignment, tokenize_command, visit_commands},
     actions_workspace::{
-        EffectiveWorkspace, effective_workspaces, launch_targets, plan_cleanup,
-        resolve_monitor_name, split_warning,
+        EffectiveWorkspace, effective_workspaces, resolve_monitor_name, split_warning,
     },
+    plan::{LaunchPlan, launch_entries},
     util::is_valid_env_key,
 };
 use crate::{
@@ -271,37 +271,32 @@ pub fn preview_report(ws: &Workset, opts: RunOptions) -> Result<Preview> {
     report
         .warnings
         .extend(split_warning(&entries).map(String::from));
-    let snapshot = hyprctl::clients()
-        .and_then(|clients| launch_targets(&entries).map(|targets| (clients, targets)));
-    let (clients, targets, cleanup) = match snapshot {
-        Ok((clients, targets)) => {
-            let plan = plan_cleanup(&entries, &targets, reuse, &clients)?;
-            (clients, targets, Some(plan))
-        }
+    let plan = match LaunchPlan::new(ws, reuse) {
+        Ok(plan) => Some(plan),
         Err(err) => {
             report.warnings.push(format!(
                 "warning: live Hyprland state unavailable ({err}). Cleanup and reuse unknown."
             ));
-            (vec![], vec![], None)
+            None
         }
     };
-    if let Some(plan) = &cleanup {
+    let entries = launch_entries(ws);
+    if let Some(plan) = &plan {
         let summary = if action == "ask before closing" {
-            format!("Windows requiring confirmation: {}", plan.count())
+            format!("Windows requiring confirmation: {}", plan.cleanup.count())
         } else {
-            format!("Existing windows to {action}: {}", plan.count())
+            format!("Existing windows to {action}: {}", plan.cleanup.count())
         };
         report.lines.push(summary);
     }
-    let monitors = if cleanup.is_some() && entries.iter().any(|e| e.monitor.is_some()) {
+    let monitors = if plan.is_some() && entries.iter().any(|e| e.monitor.is_some()) {
         hyprctl::monitors().ok()
     } else {
         None
     };
-    let mut claimed = HashSet::new();
     let mut shown = HashSet::new();
     for (i, entry) in entries.iter().enumerate() {
-        let target = targets.get(i);
+        let target = plan.as_ref().map(|p| &p.targets[i]);
         let label = target.map(|t| t.hypr_rule_spec()).unwrap_or_else(|| {
             entry
                 .workspace
@@ -323,11 +318,11 @@ pub fn preview_report(ws: &Workset, opts: RunOptions) -> Result<Preview> {
                     .push(format!("  Target monitor {spec} (unverified)")),
             }
         }
-        if let (Some(plan), Some(t)) = (&cleanup, target) {
+        if let (Some(plan), Some(t)) = (&plan, target) {
             let ctx = t.context();
-            for client in &clients {
+            for client in &plan.clients {
                 if ctx.matches(&client.workspace)
-                    && plan.contains(client)
+                    && plan.cleanup.contains(client)
                     && shown.insert(&client.address)
                 {
                     report.lines.push(format!(
@@ -338,12 +333,12 @@ pub fn preview_report(ws: &Workset, opts: RunOptions) -> Result<Preview> {
             }
         }
         let mut n = 0;
-        visit_commands(entry, &mut |slot, group| {
+        visit_commands(entry, &mut |slot, tab| {
             n += 1;
             let kind = if entry.layout.is_none() {
                 format!("Command {n}")
-            } else if let Some(idx) = group {
-                format!("  Group tab {idx}")
+            } else if tab > 0 {
+                format!("  Group tab {tab}")
             } else {
                 format!("Slot #{}", slot.slot_id)
             };
@@ -352,9 +347,10 @@ pub fn preview_report(ws: &Workset, opts: RunOptions) -> Result<Preview> {
                     .lines
                     .push(format!("  {kind} placement: {}", slot.placement));
             }
-            let matched = find_reusable_client(slot, &clients, &claimed);
+            let matched = plan
+                .as_ref()
+                .and_then(|p| p.matched((i, slot.slot_id, tab)));
             if reuse && let Some(c) = matched {
-                claimed.insert(c.address.clone());
                 let movement = if target.is_some_and(|t| !t.context().matches(&c.workspace)) {
                     format!(" and move from workspace {}", c.workspace.name)
                 } else {
@@ -365,7 +361,7 @@ pub fn preview_report(ws: &Workset, opts: RunOptions) -> Result<Preview> {
                     c.class, c.address
                 ));
             } else {
-                let verb = if reuse && cleanup.is_none() {
+                let verb = if reuse && plan.is_none() {
                     "may launch"
                 } else {
                     "would launch"
@@ -384,7 +380,7 @@ pub fn preview_report(ws: &Workset, opts: RunOptions) -> Result<Preview> {
                         .push(format!("    Working directory {}", cwd.display()));
                 }
                 if let Some(class) = &slot.match_class
-                    && cleanup.is_some()
+                    && plan.is_some()
                     && matched.is_none()
                 {
                     report.lines.push(format!(

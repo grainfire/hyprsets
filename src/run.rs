@@ -2,6 +2,7 @@ mod actions_layout;
 mod actions_workspace;
 mod inspect;
 mod lock;
+mod plan;
 pub use inspect::{preview, preview_report, validate};
 mod util;
 

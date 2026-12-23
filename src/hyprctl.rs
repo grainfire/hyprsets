@@ -8,6 +8,9 @@ use crate::{
     run::{WorkspaceTarget, WorkspaceTargetKind},
 };
 
+/// Start of the window tags that record which slot a window was launched for.
+pub const TAG_PREFIX: &str = "hyprsets:";
+
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WorkspaceBasic {
@@ -29,6 +32,14 @@ pub struct Client {
     pub floating: bool,
     pub grouped: Vec<String>,
     pub monitor: i32,
+    pub tags: Vec<String>,
+}
+
+impl Client {
+    pub fn has_tag(&self, tag: &str) -> bool {
+        // Hyprland marks tags set by launch rules with an asterisk.
+        self.tags.iter().any(|t| t.trim_end_matches('*') == tag)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -142,20 +153,25 @@ pub fn format_eval_dispatch(expr: &str) -> String {
     format!("hl.dispatch({expr})")
 }
 
-pub fn format_exec_cmd(cmd: &str) -> String {
-    format!("hl.dsp.exec_cmd({})", lua_string(cmd))
+/// Launch a command with window rules for the window it opens.
+pub fn format_exec_cmd(cmd: &str, rules: &[(&str, String)]) -> String {
+    let cmd = lua_string(cmd);
+    if rules.is_empty() {
+        return format!("hl.dsp.exec_cmd({cmd})");
+    }
+    let rules: Vec<_> = rules
+        .iter()
+        .map(|(name, value)| format!("{name} = {}", lua_string(value)))
+        .collect();
+    format!("hl.dsp.exec_cmd({cmd}, {{ {} }})", rules.join(", "))
 }
 
-pub fn format_exec_cmd_on_workspace(cmd: &str, workspace_spec: &str, silent: bool) -> String {
-    let ws_rule = if silent {
-        format!("{workspace_spec} silent")
-    } else {
-        workspace_spec.to_string()
-    };
+pub fn format_tag_window(addr: &str, change: &str) -> String {
+    let window = format!("address:{addr}");
     format!(
-        "hl.dsp.exec_cmd({}, {{ workspace = {} }})",
-        lua_string(cmd),
-        lua_string(&ws_rule)
+        "hl.dsp.window.tag({{ tag = {}, window = {} }})",
+        lua_string(change),
+        lua_string(&window)
     )
 }
 
@@ -292,12 +308,34 @@ pub fn eval_dispatch(expr: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn exec_cmd(cmd: &str) -> Result<()> {
-    eval_dispatch(&format_exec_cmd(cmd))
+pub fn exec_cmd(cmd: &str, rules: &[(&str, String)]) -> Result<()> {
+    eval_dispatch(&format_exec_cmd(cmd, rules))
 }
 
-pub fn exec_cmd_on_workspace(cmd: &str, workspace_spec: &str, silent: bool) -> Result<()> {
-    eval_dispatch(&format_exec_cmd_on_workspace(cmd, workspace_spec, silent))
+pub fn move_window_out_of_group(addr: &str) -> Result<()> {
+    let window = lua_string(&format!("address:{addr}"));
+    eval_dispatch(&format!(
+        "hl.dsp.window.move({{ out_of_group = true, window = {window} }})"
+    ))
+}
+
+/// Record the slot a window belongs to, replacing any earlier one.
+pub fn assign_slot_tag(client: &Client, tag: &str) {
+    let stale = client
+        .tags
+        .iter()
+        .filter(|t| t.starts_with(TAG_PREFIX) && t.trim_end_matches('*') != tag)
+        .map(|t| format!("-{t}"));
+    let new = (!client.has_tag(tag)).then(|| format!("+{tag}"));
+    for change in stale.chain(new) {
+        if let Err(err) = eval_dispatch(&format_tag_window(&client.address, &change)) {
+            eprintln!(
+                "warning: could not tag {} window, so reuse may not recognise it: {err}",
+                client.class
+            );
+            return;
+        }
+    }
 }
 
 pub fn move_window_to_workspace(addr: &str, workspace_spec: &str, follow: bool) -> Result<()> {
@@ -506,7 +544,7 @@ mod tests {
     #[test]
     fn format_dispatch_helpers_match_hyprland_057_lua_api() {
         assert_eq!(
-            format_eval_dispatch(&format_exec_cmd("kitty -e sh -c \"echo hi\"")),
+            format_eval_dispatch(&format_exec_cmd("kitty -e sh -c \"echo hi\"", &[])),
             r#"hl.dispatch(hl.dsp.exec_cmd("kitty -e sh -c \"echo hi\""))"#
         );
         assert_eq!(
@@ -546,12 +584,18 @@ mod tests {
             r#"hl.dsp.layout("preselect d")"#
         );
         assert_eq!(
-            format_exec_cmd_on_workspace("kitty", "3", false),
+            format_exec_cmd("kitty", &[("workspace", "3".into())]),
             r#"hl.dsp.exec_cmd("kitty", { workspace = "3" })"#
         );
         assert_eq!(
-            format_exec_cmd_on_workspace("kitty", "name:dev", true),
-            r#"hl.dsp.exec_cmd("kitty", { workspace = "name:dev silent" })"#
+            format_exec_cmd(
+                "kitty",
+                &[
+                    ("workspace", "name:dev silent".into()),
+                    ("tag", "+hyprsets:1".into())
+                ]
+            ),
+            r#"hl.dsp.exec_cmd("kitty", { workspace = "name:dev silent", tag = "+hyprsets:1" })"#
         );
         assert_eq!(
             format_move_window_to_workspace("0x55eefb7eaa20", "4", true),

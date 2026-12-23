@@ -592,15 +592,17 @@ esac
     assert_eq!(fs::read_dir(dir.0.join("dotfiles")).unwrap().count(), 2);
 }
 
-/// A stub session: workspace focus and special workspaces respond to dispatches,
-/// and `foot -a <class>` opens a window on the workspace in its launch rule.
+/// A stub session with stateful focus, special workspaces and windows. Launching
+/// `foot -a <class>` opens a window on the workspace in its launch rule.
 const SESSION: &str = r#"#!/bin/bash
 ws=1; [ -f ws ] && ws=$(<ws)
 special=; [ -f special ] && special=$(<special)
+[ -f windows ] && mapfile -t all < windows
+save() { printf '%s\n' "${all[@]}" > windows; }
 case "$*" in
 "monitors -j") echo "[{\"id\":0,\"name\":\"DP-1\",\"focused\":true,\"activeWorkspace\":{\"id\":$ws,\"name\":\"$ws\"},\"specialWorkspace\":{\"id\":0,\"name\":\"$special\"}}]" ;;
 "activewindow -j") echo '{}' ;;
-"clients -j") out=; [ -f windows ] && while read -r w; do out="$out${out:+,}$w"; done <windows; echo "[$out]" ;;
+"clients -j") IFS=,; echo "[${all[*]}]" ;;
 "getoption dwindle:preserve_split") [ -f no-preserve ] && echo "bool: false" || echo "bool: true" ;;
 eval*)
     echo "$2" >> actions
@@ -609,9 +611,23 @@ eval*)
         name=special:${BASH_REMATCH[1]:-special}
         [ "$special" = "$name" ] && : > special || echo "$name" > special
     elif [[ $2 =~ 'foot -a '([a-z]+) ]]; then
-        class=${BASH_REMATCH[1]}; on=${special:-$ws}
+        class=${BASH_REMATCH[1]}; on=${special:-$ws}; tag=
+        n=1; [ -f count ] && n=$(($(<count) + 1)); echo $n > count
         [[ $2 =~ 'workspace = "'([^\" ]+) ]] && on=${BASH_REMATCH[1]}
-        echo "{\"address\":\"0x$class\",\"pid\":0,\"class\":\"$class\",\"size\":[9,9],\"workspace\":{\"id\":0,\"name\":\"$on\"}}" >> windows
+        [[ $2 =~ 'tag = "+'([^\"]+) ]] && tag=",\"${BASH_REMATCH[1]}*\""
+        all+=("{\"address\":\"0x$class$n\",\"class\":\"$class\",\"size\":[9,9],\"tags\":[\"\"$tag],\"workspace\":{\"id\":0,\"name\":\"$on\"}}")
+        save
+    elif [[ $2 =~ 'address:'(0x[a-z0-9]+) ]]; then
+        address="\"${BASH_REMATCH[1]}\""
+        for i in "${!all[@]}"; do
+            [[ ${all[i]} == *"$address"* ]] || continue
+            if [[ $2 =~ 'tag = "+'([^\"]+) ]]; then all[i]=${all[i]/'[""'/'["","'${BASH_REMATCH[1]}'"'}
+            elif [[ $2 =~ 'tag = "-'([^\"]+) ]]; then all[i]=${all[i]/',"'"${BASH_REMATCH[1]}"'"'/}
+            elif [[ $2 =~ 'move({ workspace = "'([^\"]+) ]]; then all[i]="${all[i]%\"name\"*}\"name\":\"${BASH_REMATCH[1]}\"}}"
+            elif [[ $2 == *window.close* ]]; then unset "all[i]"
+            fi
+        done
+        save
     fi
     echo ok ;;
 *) exit 1 ;;
@@ -685,7 +701,6 @@ fn silent_split_on_a_special_workspace_hides_it_again() {
     assert_eq!(fs::read_to_string(dir.0.join("special")).unwrap(), "");
 
     // One that was already open stays open.
-    fs::remove_file(dir.0.join("windows")).unwrap();
     dir.write("special", "special:pad\n");
     let out = dir.run(&["run", "demo", "--keep", "--silent"]);
     assert!(out.status.success(), "{out:?}");
@@ -721,7 +736,6 @@ fn split_launch_warns_when_hyprland_ignores_directions() {
     };
     assert!(!warned("--dry-run") && !warned("--keep"));
     dir.write("no-preserve", "");
-    fs::remove_file(dir.0.join("windows")).unwrap();
     assert!(warned("--dry-run") && warned("--keep"));
 }
 
@@ -767,4 +781,102 @@ fn capture_moves_a_workset_between_tabs_and_list_shows_its_only_entry() {
     let list = String::from_utf8(out.stdout).unwrap();
     assert!(list.contains("ws:7 | mon:DP-1"), "{list}");
     assert!(list.contains("tabs:B(b)"), "{list}");
+}
+
+/// What a run did, as `(what it opened, addresses it reused)`.
+fn outcome(out: &Output, open: &str, reuse: &str) -> (Vec<String>, Vec<String>) {
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout.clone()).unwrap();
+    let opened = text
+        .lines()
+        .filter_map(|l| Some(l.split_once(open)?.1.into()));
+    let reused = text.lines().filter(|l| l.contains(reuse)).map(|l| {
+        let address = &l[l.find("(0x").unwrap() + 1..];
+        address[..address.find(')').unwrap()].to_string()
+    });
+    (opened.collect(), reused.collect())
+}
+
+/// Run with reuse and check that the dry run promised the same thing.
+fn reuse_run(dir: &Sandbox, mode: &str) -> (Vec<String>, Vec<String>) {
+    let args = ["run", "demo", mode, "--reuse"];
+    let dry = dir.run(&[&args[..], &["--dry-run"]].concat());
+    let promised = outcome(&dry, "would launch ", "would reuse ");
+    let done = outcome(&dir.run(&args), "exec: ", " reuse: ");
+    assert_eq!(done, promised);
+    done
+}
+
+#[test]
+fn reuse_returns_identical_terminals_to_their_own_slots() {
+    // Three terminals of the same class, one of them a grouped tab.
+    let config = split_workset("4", [1, 2])
+        .replace("match_class=\"left\"\n", "group=[\"foot -a foot\"]\n")
+        .replace("match_class=\"right\"\n", "")
+        .replace("foot -a left", "foot -a foot")
+        .replace("foot -a right", "foot -a foot");
+    let dir = Sandbox::session(&config);
+    let none = Vec::<String>::new();
+    let (opened, reused) = reuse_run(&dir, "--keep");
+    assert_eq!((opened.len(), reused), (3, none.clone()));
+    // Both slots stay out of tab groups. The tab must be free to join one.
+    assert_eq!(dir.log().matches("group = \"barred\"").count(), 2);
+
+    // List the windows in another order, on another workspace, beside a stranger.
+    let file = fs::read_to_string(dir.0.join("windows")).unwrap();
+    let mut windows: Vec<_> = file.lines().rev().map(String::from).collect();
+    windows[0] = windows[0].replace("\"name\":\"4\"", "\"name\":\"7\"");
+    let stranger = "{\"address\":\"0xfoot9\",\"class\":\"foot\",\"tags\":[\"\"],\"workspace\":{\"id\":0,\"name\":\"4\"}}";
+    windows.insert(0, stranger.into());
+    dir.write("windows", &(windows.join("\n") + "\n"));
+    let ours = ["0xfoot1", "0xfoot2", "0xfoot3"].map(String::from).to_vec();
+    assert_eq!(reuse_run(&dir, "--clean"), (none.clone(), ours.clone()));
+
+    // Cleanup closed only the stranger, and the moved window came back.
+    let file = fs::read_to_string(dir.0.join("windows")).unwrap();
+    assert!(!file.contains("0xfoot9"), "{file}");
+    assert_eq!(file.matches("\"name\":\"4\"").count(), 3, "{file}");
+
+    // Editing a slot launches the new command and leaves the other slot alone.
+    dir.write(
+        "sets.toml",
+        &config.replacen("wait_after_ms=0", "cwd=\"/\"\nwait_after_ms=0", 1),
+    );
+    let (opened, reused) = reuse_run(&dir, "--keep");
+    assert_eq!((opened.len(), reused), (2, vec![ours[2].clone()]));
+}
+
+#[test]
+fn reuse_recognises_terminals_opened_by_plain_commands() {
+    let dir = Sandbox::session(
+        "[[workset]]\nid=\"demo\"\nname=\"Demo\"\ndesc=\"\"\nworkspace=\"4\"\ncommands=[\"foot -a foot\"]\n",
+    );
+    assert_eq!(reuse_run(&dir, "--keep").0.len(), 1);
+    let again = (vec![], vec!["0xfoot1".to_string()]);
+    assert_eq!(reuse_run(&dir, "--keep"), again);
+    assert_eq!(dir.log().matches("exec_cmd").count(), 1);
+}
+
+#[test]
+fn a_window_matched_by_class_joins_the_slot_that_reuses_it() {
+    let dir = Sandbox::session(&leaf_workset("4", ""));
+    dir.write(
+        "windows",
+        "{\"address\":\"0xsolo9\",\"class\":\"solo\",\"tags\":[\"\",\"hyprsets:0ld*\",\"mine\"],\"workspace\":{\"id\":0,\"name\":\"2\"}}\n",
+    );
+    assert_eq!(reuse_run(&dir, "--keep").1, ["0xsolo9"]);
+    let file = fs::read_to_string(dir.0.join("windows")).unwrap();
+    assert!(!file.contains("0ld") && file.contains("\"mine\""), "{file}");
+    assert_eq!(file.matches("hyprsets:").count(), 1, "{file}");
+}
+
+#[test]
+fn a_launch_continues_when_hyprland_cannot_tag_windows() {
+    let dir = Sandbox::session(&leaf_workset("4", ""));
+    let refuse = "*window.tag*) echo 'no such dispatcher' ;;\neval*)";
+    dir.executable("hyprctl", &SESSION.replacen("eval*)", refuse, 1));
+    let out = dir.run(&["run", "demo", "--keep"]);
+    assert!(out.status.success(), "{out:?}");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("could not tag solo window"), "{err}");
 }

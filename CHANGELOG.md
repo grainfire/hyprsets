@@ -3,6 +3,15 @@
 All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
+### Added
+- Recognise windows that HyprSets launched, using Hyprland window tags. `--reuse` now works for terminals without `match_class` and returns several windows of one app to their own slots.
+
+### Changed
+- The dry run, the cleanup prompt and the launch follow one plan made from the same list of open windows. A window that closes in the meantime is launched again.
+- When matching by class, prefer windows that do not belong to another slot.
+
+### Fixed
+- Keep split windows out of a neighbouring slot's tab group when Hyprland's `group:auto_group` is on, which is the default.
 
 ## [0.5.3] - 2026-12-22
 ### Added

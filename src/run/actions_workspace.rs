@@ -16,7 +16,8 @@ use crate::{
 
 use super::{
     WINDOW_APPEAR_TIMEOUT, WINDOW_POLL_INTERVAL, WORKSPACE_SWITCH_TIMEOUT, acquire_launch_lock,
-    actions_layout::{collect_reusable_addresses, run_commands, run_layout},
+    actions_layout::{run_commands, run_layout},
+    plan::LaunchPlan,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -494,7 +495,7 @@ fn wait_for_target_workspace(target: &WorkspaceTarget, verbose: bool) -> Result<
 }
 
 pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan>) -> Result<()> {
-    let mut entries = effective_workspaces(ws);
+    let entries = effective_workspaces(ws);
     check_placements(&entries)?;
     let errors = super::inspect::workset_errors(ws, &entries);
     let may_close = opts.clean_policy == CleanPolicy::Clean
@@ -508,9 +509,6 @@ pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan
     // Nothing gets closed, so launch what still works.
     for error in &errors {
         eprintln!("warning: {error}");
-    }
-    for layout in entries.iter_mut().filter_map(|e| e.layout.as_mut()) {
-        layout.make_slot_ids_unique();
     }
     let _launch_lock = acquire_launch_lock(opts.verbose)?;
     let effective_opts = RunOptions {
@@ -527,33 +525,26 @@ pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan
     };
 
     let mut did_switch_focus = false;
-    let targets = launch_targets(&entries)?;
-    let cleanup = if opts.clean_policy == CleanPolicy::Keep {
-        CleanupPlan::default()
-    } else {
-        let mut plan = plan_cleanup(
-            &entries,
-            &targets,
-            effective_opts.reuse,
-            &hyprctl::clients()?,
-        )?;
-        if let Some(approved) = approved {
-            plan.windows.retain(|key| approved.windows.contains(key));
-        }
-        plan
-    };
-    let mut global_claimed: HashSet<String> = HashSet::new();
-    if let Some(warning) = split_warning(&entries) {
+    let mut plan = LaunchPlan::new(ws, effective_opts.reuse)?;
+    if opts.clean_policy == CleanPolicy::Keep {
+        plan.cleanup = CleanupPlan::default();
+    } else if let Some(approved) = approved {
+        let windows = &mut plan.cleanup.windows;
+        windows.retain(|key| approved.windows.contains(key));
+    }
+    let plan = plan;
+    if let Some(warning) = split_warning(&plan.entries) {
         eprintln!("{warning}");
     }
     let mut missing = Vec::new();
 
     let run_result = (|| -> Result<()> {
-        for (index, (entry, workspace_target)) in entries.iter().zip(&targets).enumerate() {
+        for (index, (entry, workspace_target)) in plan.entries.iter().zip(&plan.targets).enumerate()
+        {
             println!(
                 "[Workspace {}/{}] {}",
                 index + 1,
-                entries.len(),
+                plan.entries.len(),
                 workspace_target.hypr_rule_spec()
             );
             let focus = !effective_opts.silent
@@ -574,8 +565,7 @@ pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan
                 &workspace_ctx,
                 effective_opts.verbose,
                 effective_opts.clean_policy,
-                &cleanup,
-                &global_claimed,
+                &plan.cleanup,
             )
             .context("failed to clean target workspace before launch")?
             {
@@ -588,15 +578,8 @@ pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan
 
             if let Some(layout) = &entry.layout {
                 println!("launching workset '{}' with layout...", entry.name);
-                let absent = run_layout(
-                    layout,
-                    entry,
-                    effective_opts,
-                    &workspace_ctx,
-                    workspace_target,
-                    &mut global_claimed,
-                )
-                .with_context(|| format!("failed to launch layout (id: {})", entry.id))?;
+                let absent = run_layout(layout, &plan, index, effective_opts, &workspace_ctx)
+                    .with_context(|| format!("failed to launch layout (id: {})", entry.id))?;
                 missing.extend(
                     absent
                         .into_iter()
@@ -607,14 +590,8 @@ pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan
                     "launching workset '{}' (commands sequential)...",
                     entry.name
                 );
-                run_commands(
-                    entry,
-                    effective_opts,
-                    &workspace_ctx,
-                    workspace_target,
-                    &mut global_claimed,
-                )
-                .with_context(|| format!("failed to run commands (id: {})", entry.id))?;
+                run_commands(&plan, index, effective_opts, &workspace_ctx)
+                    .with_context(|| format!("failed to run commands (id: {})", entry.id))?;
             }
             // In the background, the workspace exists only once it has a window.
             if !focus && let Some(mon_spec) = entry.monitor.as_deref() {
@@ -636,7 +613,7 @@ pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan
         && did_switch_focus
         && let Some(orig) = &orig_focus
     {
-        restore_original_focus(orig, &targets, effective_opts.verbose);
+        restore_original_focus(orig, &plan.targets, effective_opts.verbose);
     }
 
     run_result
@@ -662,26 +639,14 @@ fn check_placements(entries: &[EffectiveWorkspace]) -> Result<()> {
 pub fn workspace_cleanup_status(ws: &Workset) -> Result<CleanupPlan> {
     let entries = effective_workspaces(ws);
     check_placements(&entries)?;
-    plan_cleanup(
-        &entries,
-        &launch_targets(&entries)?,
-        ws.reuse,
-        &hyprctl::clients()?,
-    )
+    Ok(LaunchPlan::new(ws, ws.reuse)?.cleanup)
 }
 
 pub(super) fn plan_cleanup(
-    entries: &[EffectiveWorkspace],
     targets: &[WorkspaceTarget],
-    reuse: bool,
+    reserved: &HashSet<String>,
     clients: &[Client],
 ) -> Result<CleanupPlan> {
-    let mut reserved = HashSet::new();
-    if reuse {
-        for entry in entries {
-            collect_reusable_addresses(entry, clients, &mut reserved);
-        }
-    }
     let ancestors = collect_ancestor_pids()?;
     let mut plan = CleanupPlan::default();
     let mut labels = Vec::new();
@@ -712,18 +677,13 @@ fn clean_workspace(
     verbose: bool,
     clean_policy: CleanPolicy,
     plan: &CleanupPlan,
-    claimed: &HashSet<String>,
 ) -> Result<WorkspaceCleanAction> {
     if plan.count() == 0 {
         return Ok(WorkspaceCleanAction::Proceed);
     }
     let candidates: Vec<_> = hyprctl::clients()?
         .into_iter()
-        .filter(|c| {
-            target_context.matches(&c.workspace)
-                && plan.contains(c)
-                && !claimed.contains(&c.address)
-        })
+        .filter(|c| target_context.matches(&c.workspace) && plan.contains(c))
         .collect();
     let label = target_context.label();
 
@@ -1104,7 +1064,12 @@ mod tests {
                 ..make("self", 1, "1")
             },
         ];
-        let plan = plan_cleanup(&entries, &targets, true, &clients).unwrap();
+        let cleanup = |reuse| {
+            LaunchPlan::build(entries.clone(), targets.clone(), clients.to_vec(), reuse)
+                .unwrap()
+                .cleanup
+        };
+        let plan = cleanup(true);
         assert_eq!(plan.summary, "1 (1), name:docs (1)");
         assert_eq!(plan.count(), 2);
         assert!(!plan.contains(&clients[0]));
@@ -1112,11 +1077,6 @@ mod tests {
         assert!(plan.contains(&clients[2]));
         assert!(!plan.contains(&make("new", 1, "1")));
         assert!(!plan.contains(&make("extra", 2, "2")));
-        assert_eq!(
-            plan_cleanup(&entries, &targets, false, &clients)
-                .unwrap()
-                .count(),
-            3
-        );
+        assert_eq!(cleanup(false).count(), 3);
     }
 }

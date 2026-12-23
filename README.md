@@ -15,7 +15,7 @@ HyprSets is a fast, lightweight TUI and CLI launcher for Hyprland worksets — d
 - **Live Workspace Capture (CLI & In-App TUI):** `hyprsets capture` and the Home TUI `[s Capture]` dialog snapshot active, named, or `--all-workspaces` desks — recursively inferring tiled split trees and ratios, collapsing native Hyprland tab groups into `group = [...]`, and resolving Omarchy `.desktop` apps, web apps, browsers, and terminal working directories.
 - **Multi-Workspace & Monitor Targeting:** A single workset can span multiple workspaces (`[[workset.workspaces]]`) and pin workspaces to monitors by name (`DP-1`, `eDP-1`) or description substring (`monitor`).
 - **Grouped / Tabbed Windows per Slot:** Slots support `group = [...]` to launch multiple windows stacked inside one native Hyprland tab group.
-- **Window Reuse & Silent Launching:** `--reuse` (`reuse = true`) preserves and moves matching already-open windows (`match_class` or conservative command inference) instead of spawning duplicates; `--silent` (`silent = true`) uses Hyprland `exec_cmd(..., { workspace = "... silent" })`, checks launch identity before moving newly opened layout windows across workspaces, and restores original focus.
+- **Window Reuse & Silent Launching:** `--reuse` (`reuse = true`) returns each window to the slot it was launched for, including terminals and several windows of one app, and otherwise matches open windows by `match_class` or conservative command inference; `--silent` (`silent = true`) uses Hyprland `exec_cmd(..., { workspace = "... silent" })`, checks launch identity before moving newly opened layout windows across workspaces, and restores original focus.
 - **Safe Launch Modes & Non-Interactive CLI:** The TUI launch prompt offers `[y Close & launch]`, `[k Keep & launch]`, and `[n Cancel]`; the CLI adds `--clean` / `--keep` and safely keeps existing windows on non-TTY stdin.
 - **Light & Dark Theme Support + Reliability Fixes:** Removed hardcoded black/white TUI colors in favor of terminal-default `Color::Reset` + `Modifier::REVERSED`, added atomic config/state saves, added POSIX env-key validation and `export` scoping for compound commands, updated the `.desktop` entry to `xdg-terminal-exec --app-id=TUI.float`, and added `hyprsets list [--json]`.
 
@@ -83,7 +83,7 @@ Config path: `~/.config/hyprsets/hyprsets.toml` by default (override with `-c, -
   - Before closing windows, HyprSets checks the selected workset across all its workspaces using the same static checks as `validate`. Cleanup waits for the selected windows by address and process ID.
   - `--clean`: close existing windows on the target workspace(s) without prompting (preserves reusable matches when `--reuse` is active).
   - `--keep`: leave existing windows open without prompting (also the safe default when stdin is non-interactive).
-  - `--reuse`: reuse matching already-open windows instead of launching duplicates.
+  - `--reuse`: reuse already-open windows instead of launching duplicates. See [Window reuse](#window-reuse).
   - `--silent`: launch in the background via workspace launch rules. Layouts with splits or grouped tabs need focus while they are built, so those switch briefly and then restore your original monitor, workspace and hidden special workspaces.
 - `hyprsets capture <id> [--name <NAME>] [--desc <DESC>] [--workspace <WS> | --all-workspaces] [--tab <TAB_ID>] [--force] [--include-self] [--dry-run]` — snapshot a live workspace (or all non-empty numbered and named workspaces except special workspaces with `--all-workspaces`) as a workset:
   - Records floating sizes and monitor-relative positions, including workspaces with only floating windows. The Home capture dialog uses the same logic.
@@ -278,6 +278,19 @@ Configuration notes:
 - `wait_after_ms` on a layout slot overrides the default `150ms` settle pause after its window appears.
 - `launch_timeout_ms` on a layout slot sets how long to wait for its window, and for each of its grouped tabs. The default is `8000`. Raise it for apps that start slowly at login.
 - Slot `command` strings are executed through Hyprland's `hl.dsp.exec_cmd`, so shell quoting applies.
+
+### Window reuse
+
+HyprSets tags each window it launches with the slot it belongs to. You can see the `hyprsets:…` tags in `hyprctl clients`. With `--reuse` or `reuse = true`:
+
+1. A tagged window goes back to its own slot, even if other windows have the same class.
+2. Any other slot takes an open window that matches its `match_class` or command, preferring windows that belong to no slot. Terminals need a tag or a `match_class`, because their class does not say what runs inside.
+3. Slots with no match launch as usual.
+
+- Changing a slot's command, working directory, `match_class` or ID changes its tag. The same goes for changing the workset ID or the order of its workspaces.
+- Windows opened before v0.6.0 have no tag. They get one the first time a slot reuses them.
+- Entries that use `commands` do not wait for their windows. If an app opens the window from a process that was already running, that window is not tagged.
+- The dry run, the cleanup prompt and the launch follow the same plan, so the dry run shows which window each slot will get.
 
 ### Per-window placement
 
