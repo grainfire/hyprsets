@@ -3,6 +3,26 @@
 All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
+### Added
+- Undo changes in the layout editor with `u`.
+- Report setting names that HyprSets does not recognise, such as typos. `hyprsets validate` lists them as errors, and launches, captures and the home screen warn about them.
+- Warn when Hyprland will ignore a layout's split directions because `dwindle:preserve_split` is off.
+
+### Changed
+- Double-clicking a slot in the editor edits its command instead of splitting it. Splitting selects the new slot.
+- Repeated ratio changes in the editor save once and count as one undo step.
+- `--silent` leaves focus alone unless a layout has splits or grouped tabs, which need it briefly.
+- Launches that keep existing windows report configuration problems as warnings and open what still works.
+
+### Fixed
+- Return to the home screen with the error when a launch started there fails.
+- Hide a special workspace again after a silent launch opened it.
+- Launch into the unnamed `special` workspace instead of timing out.
+- Open both windows when two slots share an ID.
+- Move a workset to the chosen tab with `capture --force --tab` instead of leaving it in two tabs.
+- Show the workspace and monitor of a single `[[workset.workspaces]]` entry in `hyprsets list`.
+- Show the real default wait in the slot editor.
+- Restore the terminal if HyprSets crashes.
 
 ## [0.5.2] - 2026-12-21
 ### Added

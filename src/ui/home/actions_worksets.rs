@@ -12,6 +12,15 @@ use crate::{
 use super::HomeApp;
 
 impl HomeApp {
+    pub(super) fn show_startup_problems(&mut self, launch_error: Option<String>) {
+        if let Some(key) = self.cfg.unknown_keys.first() {
+            self.message = Some(format!("Ignored: {key}. Saving here removes it."));
+        }
+        if let Some(error) = launch_error {
+            self.report("Launch failed", error);
+        }
+    }
+
     pub(super) fn begin_run_selected(&mut self) -> Result<Option<super::HomeExit>> {
         let Some(ws) = self.current_workset() else {
             return Ok(None);
@@ -20,7 +29,13 @@ impl HomeApp {
     }
 
     pub(super) fn begin_run(&mut self, ws: Workset) -> Result<Option<super::HomeExit>> {
-        let status = workspace_cleanup_status(&ws)?;
+        let status = match workspace_cleanup_status(&ws) {
+            Ok(status) => status,
+            Err(err) => {
+                self.report("Launch failed", format!("{err:#}"));
+                return Ok(None);
+            }
+        };
         let id = ws.id.clone();
         let name = ws.name.clone();
         if status.count() == 0 {

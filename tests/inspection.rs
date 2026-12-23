@@ -591,3 +591,180 @@ esac
     assert!(dir.0.join("sets.toml.bak.1").is_file());
     assert_eq!(fs::read_dir(dir.0.join("dotfiles")).unwrap().count(), 2);
 }
+
+/// A stub session: workspace focus and special workspaces respond to dispatches,
+/// and `foot -a <class>` opens a window on the workspace in its launch rule.
+const SESSION: &str = r#"#!/bin/bash
+ws=1; [ -f ws ] && ws=$(<ws)
+special=; [ -f special ] && special=$(<special)
+case "$*" in
+"monitors -j") echo "[{\"id\":0,\"name\":\"DP-1\",\"focused\":true,\"activeWorkspace\":{\"id\":$ws,\"name\":\"$ws\"},\"specialWorkspace\":{\"id\":0,\"name\":\"$special\"}}]" ;;
+"activewindow -j") echo '{}' ;;
+"clients -j") out=; [ -f windows ] && while read -r w; do out="$out${out:+,}$w"; done <windows; echo "[$out]" ;;
+"getoption dwindle:preserve_split") [ -f no-preserve ] && echo "bool: false" || echo "bool: true" ;;
+eval*)
+    echo "$2" >> actions
+    if [[ $2 =~ 'focus({ workspace = "'([0-9]+) ]]; then echo "${BASH_REMATCH[1]}" > ws
+    elif [[ $2 =~ 'toggle_special('\"?([a-z]*) ]]; then
+        name=special:${BASH_REMATCH[1]:-special}
+        [ "$special" = "$name" ] && : > special || echo "$name" > special
+    elif [[ $2 =~ 'foot -a '([a-z]+) ]]; then
+        class=${BASH_REMATCH[1]}; on=${special:-$ws}
+        [[ $2 =~ 'workspace = "'([^\" ]+) ]] && on=${BASH_REMATCH[1]}
+        echo "{\"address\":\"0x$class\",\"pid\":0,\"class\":\"$class\",\"size\":[9,9],\"workspace\":{\"id\":0,\"name\":\"$on\"}}" >> windows
+    fi
+    echo ok ;;
+*) exit 1 ;;
+esac
+"#;
+
+impl Sandbox {
+    fn session(config: &str) -> Self {
+        let dir = Self::new();
+        dir.executable("hyprctl", SESSION);
+        dir.executable("foot", "#!/bin/sh\n");
+        dir.write("sets.toml", config);
+        dir
+    }
+    fn log(&self) -> String {
+        fs::read_to_string(self.0.join("actions")).unwrap_or_default()
+    }
+}
+
+fn leaf(at: &str, id: u32, class: &str, extra: &str) -> String {
+    format!(
+        "[{at}]\ntype=\"leaf\"\nslot_id={id}\ncommand=\"foot -a {class}\"\nmatch_class=\"{class}\"\nwait_after_ms=0\n{extra}\n"
+    )
+}
+
+fn split_workset(workspace: &str, ids: [u32; 2]) -> String {
+    format!(
+        "[[workset]]\nid=\"demo\"\nname=\"Demo\"\ndesc=\"\"\nworkspace=\"{workspace}\"\n[workset.layout]\ntype=\"split\"\ndirection=\"horizontal\"\nratio=1.0\n{}{}",
+        leaf("workset.layout.left", ids[0], "left", ""),
+        leaf("workset.layout.right", ids[1], "right", "")
+    )
+}
+
+fn leaf_workset(workspace: &str, extra: &str) -> String {
+    format!(
+        "[[workset]]\nid=\"demo\"\nname=\"Demo\"\ndesc=\"\"\nworkspace=\"{workspace}\"\n{}",
+        leaf("workset.layout", 1, "solo", extra)
+    )
+}
+
+#[test]
+fn silent_launch_leaves_focus_alone_unless_a_split_or_group_needs_it() {
+    for workspace in ["4", "special:pad"] {
+        for extra in ["mode=\"floating\"", ""] {
+            let dir = Sandbox::session(&leaf_workset(workspace, extra));
+            let out = dir.run(&["run", "demo", "--keep", "--silent"]);
+            assert!(out.status.success(), "{out:?}");
+            let log = dir.log();
+            assert!(log.contains(&format!("workspace = \"{workspace} silent\"")));
+            assert!(
+                !log.contains("focus(") && !log.contains("toggle_special"),
+                "{log}"
+            );
+        }
+    }
+    let dir = Sandbox::session(&split_workset("4", [1, 2]));
+    assert!(
+        dir.run(&["run", "demo", "--keep", "--silent"])
+            .status
+            .success()
+    );
+    assert!(dir.log().contains("focus({ workspace = \"4\""));
+    assert_eq!(fs::read_to_string(dir.0.join("ws")).unwrap().trim(), "1");
+}
+
+#[test]
+fn silent_split_on_a_special_workspace_hides_it_again() {
+    let dir = Sandbox::session(&split_workset("special:pad", [1, 2]));
+    let out = dir.run(&["run", "demo", "--keep", "--silent"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(fs::read_to_string(dir.0.join("special")).unwrap(), "");
+
+    // One that was already open stays open.
+    fs::remove_file(dir.0.join("windows")).unwrap();
+    dir.write("special", "special:pad\n");
+    let out = dir.run(&["run", "demo", "--keep", "--silent"]);
+    assert!(out.status.success(), "{out:?}");
+    let special = fs::read_to_string(dir.0.join("special")).unwrap();
+    assert_eq!(special.trim(), "special:pad");
+}
+
+#[test]
+fn unnamed_special_workspace_uses_the_name_hyprland_reports() {
+    let dir = Sandbox::session(&leaf_workset("special", ""));
+    let out = dir.run(&["run", "demo", "--keep"]);
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn keep_launch_warns_and_still_opens_slots_with_duplicate_ids() {
+    let dir = Sandbox::session(&split_workset("4", [1, 1]));
+    let out = dir.run(&["run", "demo", "--keep"]);
+    assert!(out.status.success(), "{out:?}");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("duplicate slot id"), "{err}");
+    assert_eq!(dir.log().matches("exec_cmd").count(), 2, "{}", dir.log());
+}
+
+#[test]
+fn split_launch_warns_when_hyprland_ignores_directions() {
+    let dir = Sandbox::session(&split_workset("4", [1, 2]));
+    let warned = |mode| {
+        let out = dir.run(&["run", "demo", mode]);
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("preserve_split")
+    };
+    assert!(!warned("--dry-run") && !warned("--keep"));
+    dir.write("no-preserve", "");
+    fs::remove_file(dir.0.join("windows")).unwrap();
+    assert!(warned("--dry-run") && warned("--keep"));
+}
+
+#[test]
+fn unknown_settings_fail_validation_and_warn_on_run() {
+    let slot = leaf("workset.workspaces.layout", 1, "solo", "lunch_timeout_ms=9");
+    let dir = Sandbox::session(&format!(
+        "colour=1\n[[tab]]\nid=\"t\"\nlabel=\"T\"\nicon=\"x\"\n[[workset]]\nid=\"demo\"\nname=\"Demo\"\ndesc=\"\"\nresue=true\n[[workset.workspaces]]\nmontior=\"DP-1\"\n{slot}"
+    ));
+    let text = |args: &[&str]| String::from_utf8(dir.run(args).stderr).unwrap();
+    for err in [text(&["validate"]), text(&["run", "demo", "--dry-run"])] {
+        for expected in [
+            "'colour' in the config",
+            "'icon' in tab 't'",
+            "'resue' in workset 'demo'",
+            "'montior' in workset 'demo' entry 1",
+            "'lunch_timeout_ms' in workset 'demo' entry 1 slot #1",
+        ] {
+            assert!(err.contains(expected), "{expected} missing in {err}");
+        }
+    }
+}
+
+#[test]
+fn capture_moves_a_workset_between_tabs_and_list_shows_its_only_entry() {
+    let dir = Sandbox::session(
+        "version=2\n[[tab]]\nid=\"a\"\nlabel=\"A\"\nworksets=[\"demo\"]\n[[tab]]\nid=\"b\"\nlabel=\"B\"\n[[workset]]\nid=\"demo\"\nname=\"Demo\"\ndesc=\"\"\ncommands=[\"foot\"]\n",
+    );
+    dir.write(
+        "windows",
+        "{\"address\":\"0x1\",\"class\":\"chromium\",\"workspace\":{\"id\":7,\"name\":\"7\"}}\n",
+    );
+    let capture = [
+        "capture",
+        "demo",
+        "--all-workspaces",
+        "--force",
+        "--tab",
+        "b",
+    ];
+    assert!(dir.run(&capture).status.success());
+    let out = dir.run(&["list"]);
+    let list = String::from_utf8(out.stdout).unwrap();
+    assert!(list.contains("ws:7 | mon:DP-1"), "{list}");
+    assert!(list.contains("tabs:B(b)"), "{list}");
+}

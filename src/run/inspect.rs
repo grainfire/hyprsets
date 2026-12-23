@@ -4,7 +4,7 @@ use super::{
     actions_layout::{find_reusable_client, is_env_assignment, tokenize_command, visit_commands},
     actions_workspace::{
         EffectiveWorkspace, effective_workspaces, launch_targets, plan_cleanup,
-        resolve_monitor_name,
+        resolve_monitor_name, split_warning,
     },
     util::is_valid_env_key,
 };
@@ -22,7 +22,7 @@ use std::{
 };
 
 pub fn validate(cfg: &AppConfig) -> Result<()> {
-    let mut errors = Vec::new();
+    let mut errors = cfg.unknown_keys.clone();
     let mut ids = HashSet::new();
     if !matches!(cfg.version, 1 | 2) {
         errors.push(format!(
@@ -268,6 +268,9 @@ pub fn preview_report(ws: &Workset, opts: RunOptions) -> Result<Preview> {
     for warning in workset_errors(ws, &entries) {
         report.warnings.push(format!("warning: {warning}"));
     }
+    report
+        .warnings
+        .extend(split_warning(&entries).map(String::from));
     let snapshot = hyprctl::clients()
         .and_then(|clients| launch_targets(&entries).map(|targets| (clients, targets)));
     let (clients, targets, cleanup) = match snapshot {

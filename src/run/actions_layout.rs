@@ -304,7 +304,7 @@ pub(crate) fn relative_direction_toward(from: &Client, to: &Client) -> &'static 
 }
 
 fn exec_on_target(exec: &str, workspace_target: &WorkspaceTarget, silent: bool) -> Result<()> {
-    if workspace_target.is_special() {
+    if workspace_target.is_special() && !silent {
         hyprctl::exec_cmd(exec)
     } else {
         hyprctl::exec_cmd_on_workspace(exec, &workspace_target.hypr_rule_spec(), silent)
@@ -423,14 +423,20 @@ fn launch_slot(
                         addr, new_client.class, new_client.workspace.name, label
                     );
                 }
-                hyprctl::move_window_to_workspace(&addr, &workspace_target.hypr_rule_spec(), true)
-                    .with_context(|| {
-                        format!(
-                            "failed to move window {addr} to {}",
-                            workspace_target.hypr_rule_spec()
-                        )
-                    })?;
-                let _ = hyprctl::focus_window(&addr);
+                hyprctl::move_window_to_workspace(
+                    &addr,
+                    &workspace_target.hypr_rule_spec(),
+                    state.focus,
+                )
+                .with_context(|| {
+                    format!(
+                        "failed to move window {addr} to {}",
+                        workspace_target.hypr_rule_spec()
+                    )
+                })?;
+                if state.focus {
+                    let _ = hyprctl::focus_window(&addr);
+                }
             }
             return Ok(Some(addr));
         }
@@ -515,6 +521,7 @@ pub(crate) fn run_commands(
 struct LayoutRunState<'a> {
     entry: &'a EffectiveWorkspace,
     opts: RunOptions,
+    focus: bool,
     workspace: &'a WorkspaceContext,
     workspace_target: &'a WorkspaceTarget,
     launched: usize,
@@ -537,6 +544,7 @@ pub(crate) fn run_layout(
     let mut state = LayoutRunState {
         entry,
         opts,
+        focus: !opts.silent || node.needs_focus(),
         workspace,
         workspace_target,
         launched: 0,
@@ -564,7 +572,9 @@ fn run_layout_inner(
             if let Some(addr) = state.launched_slots.get(&slot.slot_id) {
                 return Ok(addr.clone());
             }
-            ensure_workspace_focus(state.workspace_target, state.opts.verbose)?;
+            if state.focus {
+                ensure_workspace_focus(state.workspace_target, state.opts.verbose)?;
+            }
 
             print!("[Slot {}/{}] ", state.launched + 1, state.total_slots);
             let anchor = acquire_slot_window(slot, state, pending_ratio)?;
@@ -683,7 +693,7 @@ fn acquire_slot_window(
                 hyprctl::move_window_to_workspace(
                     &addr,
                     &state.workspace_target.hypr_rule_spec(),
-                    true,
+                    state.focus,
                 )
                 .with_context(|| {
                     format!(
@@ -692,12 +702,14 @@ fn acquire_slot_window(
                     )
                 })?;
             }
-            focus_window(
-                addr.clone(),
-                state.workspace,
-                state.opts.verbose,
-                state.workspace_target,
-            )?;
+            if state.focus {
+                focus_window(
+                    addr.clone(),
+                    state.workspace,
+                    state.opts.verbose,
+                    state.workspace_target,
+                )?;
+            }
             if slot.placement.mode == WindowMode::Tiled {
                 hyprctl::apply_placement(&addr, slot.placement)?;
             }

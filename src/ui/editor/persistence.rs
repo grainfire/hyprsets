@@ -155,6 +155,7 @@ mod tests {
     fn load_tab_state_selects_first_matching_tab() {
         let path = temp_config_path("load_tab_state");
         let cfg = AppConfig {
+            unknown_keys: Vec::new(),
             version: 1,
             default_tab: None,
             show_all_tab: None,
@@ -202,6 +203,7 @@ mod tests {
             silent: false,
         };
         let cfg = AppConfig {
+            unknown_keys: Vec::new(),
             version: 1,
             default_tab: None,
             show_all_tab: None,
@@ -261,6 +263,7 @@ mod tests {
     fn persist_workset_errors_on_conflicting_id() {
         let path = temp_config_path("persist_workset_conflict");
         let cfg = AppConfig {
+            unknown_keys: Vec::new(),
             version: 1,
             default_tab: None,
             show_all_tab: None,
@@ -307,6 +310,7 @@ mod tests {
     fn persist_workset_preserves_tab_order_on_edit() {
         let path = temp_config_path("persist_workset_order");
         let cfg = AppConfig {
+            unknown_keys: Vec::new(),
             version: 2,
             default_tab: None,
             show_all_tab: None,
@@ -402,6 +406,75 @@ mod tests {
             saved.worksets.last().unwrap().layout,
             Some(LayoutNode::Split(_))
         ));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn undo_restores_saved_states_and_nudges_save_once() {
+        use crossterm::event::{KeyCode::Char, KeyEvent, KeyModifiers};
+        let path = temp_config_path("undo");
+        let mut ws = sample_workset("undo");
+        ws.commands = vec!["one".into(), "two".into()];
+        let mut app = super::super::EditorApp::new(ws, path.clone());
+        let mut press = |codes: &str| {
+            for c in codes.chars() {
+                app.handle_key(KeyEvent::new(Char(c), KeyModifiers::NONE))
+                    .unwrap();
+            }
+        };
+        let backup = |n: u8| path.with_file_name(format!("config.toml.bak.{n}"));
+        let saved = || {
+            let cfg = AppConfig::read_only(&path).unwrap();
+            toml::to_string(cfg.worksets.last().unwrap()).unwrap()
+        };
+
+        press("+++-+");
+        assert!(!backup(1).exists());
+        press("h"); // saves the nudges, then the split
+        let split = saved();
+        assert!(backup(2).exists() && !backup(3).exists());
+        assert!(split.contains("slot_id = 3"));
+        press("dy");
+        assert!(!saved().contains("slot_id = 3"));
+        press("u");
+        assert_eq!(saved(), split);
+        press("uu");
+        let original = saved();
+        assert!(!original.contains("layout") && original.contains("\"two\""));
+        press("u");
+        assert_eq!(app.message.as_deref(), Some("Nothing to undo"));
+        assert_eq!(saved(), original);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn splitting_selects_the_new_slot_and_double_click_edits_it() {
+        use super::super::{EditorApp, LeafHit, Mode, UiMeta};
+        use crossterm::event::{KeyModifiers, MouseButton::Left, MouseEvent, MouseEventKind::Down};
+        let path = temp_config_path("double");
+        let mut ws = sample_workset("double");
+        ws.commands = vec!["one".into()];
+        let mut app = EditorApp::new(ws, path.clone());
+        app.split_selected(SplitDirection::Vertical);
+        assert_eq!(app.current_leaf().unwrap().command, "");
+        let before = app.workset.commands.clone();
+        let mut ui = UiMeta::default();
+        ui.leaf_hits.push(LeafHit {
+            rect: ratatui::layout::Rect::new(0, 0, 20, 10),
+            path: vec![super::super::Side::Left],
+        });
+        for _ in 0..2 {
+            let click = MouseEvent {
+                kind: Down(Left),
+                column: 5,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            };
+            app.handle_mouse(click, &ui).unwrap();
+        }
+        assert!(!matches!(app.mode, Mode::Normal));
+        assert_eq!(app.workset.commands, before);
+        assert_eq!(app.current_leaf().unwrap().command, "one");
         cleanup(&path);
     }
 

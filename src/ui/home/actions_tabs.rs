@@ -460,6 +460,7 @@ mod tests {
     #[test]
     fn assign_workset_to_tab_preserves_order_when_same_tab() {
         let cfg = AppConfig {
+            unknown_keys: Vec::new(),
             version: 2,
             default_tab: None,
             show_all_tab: None,

@@ -641,6 +641,7 @@ mod tests {
         dialog: CaptureDialogState,
     ) -> HomeApp {
         let cfg = AppConfig {
+            unknown_keys: Vec::new(),
             version: 2,
             default_tab: None,
             show_all_tab: None,
@@ -904,6 +905,25 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         (meta, text)
+    }
+
+    #[test]
+    fn launch_errors_and_unknown_settings_are_shown_on_the_home_screen() {
+        let mut app = home_fixture();
+        app.cfg.unknown_keys = vec!["unknown setting 'resue' in workset 'meet'".into()];
+        app.show_startup_problems(None);
+        assert!(screen(&mut app, 120, 24).1.contains("'resue'"));
+        app.show_startup_problems(Some("2 window(s) did not appear".into()));
+        let (_, text) = screen(&mut app, 120, 24);
+        assert!(text.contains("Launch failed") && text.contains("2 window(s) did not appear"));
+
+        // A launch that cannot be planned reports the reason and stays open.
+        let mut app = home_fixture();
+        let mut broken = app.cfg.worksets[0].clone();
+        let layout = "type='leaf'\nslot_id=1\ncommand='true'\nwidth=5";
+        broken.layout = Some(toml::from_str(layout).unwrap());
+        assert!(app.begin_run(broken).unwrap().is_none());
+        assert!(screen(&mut app, 120, 24).1.contains("Launch failed"));
     }
 
     #[test]

@@ -49,6 +49,8 @@ pub(crate) struct EffectiveWorkspace {
 
 #[derive(Clone, Debug)]
 struct OriginalFocus {
+    // Special workspaces that were already on screen.
+    specials: Vec<String>,
     monitor_name: Option<String>,
     workspace: WorkspaceTarget,
 }
@@ -227,7 +229,8 @@ impl WorkspaceTarget {
             },
             WorkspaceTargetKind::Special(None) => WorkspaceBasic {
                 id: 0,
-                name: "special".into(),
+                // Hyprland's own name for the unnamed special workspace.
+                name: "special:special".into(),
             },
             WorkspaceTargetKind::Special(Some(name)) => WorkspaceBasic {
                 id: 0,
@@ -301,15 +304,34 @@ fn workspace_override_from_option(raw: Option<&str>) -> Option<WorkspaceTarget> 
 }
 
 fn capture_original_focus() -> Option<OriginalFocus> {
-    let monitor_name = hyprctl::active_monitor().ok().map(|m| m.name);
+    let monitors = hyprctl::monitors().ok()?;
+    let monitor_name = monitors.iter().find(|m| m.focused).map(|m| m.name.clone());
+    let specials = monitors
+        .into_iter()
+        .map(|m| m.special_workspace.name)
+        .collect();
     let ctx = resolve_active_workspace(false).ok()?;
     Some(OriginalFocus {
+        specials,
         monitor_name,
         workspace: WorkspaceTarget::from_context(&ctx),
     })
 }
 
-fn restore_original_focus(orig: &OriginalFocus, verbose: bool) {
+fn restore_original_focus(orig: &OriginalFocus, targets: &[WorkspaceTarget], verbose: bool) {
+    // Hide special workspaces this launch opened. Toggling acts on the focused monitor.
+    let monitors = hyprctl::monitors().unwrap_or_default();
+    for monitor in &monitors {
+        let special = &monitor.special_workspace;
+        let opened = |t: &&WorkspaceTarget| t.is_special() && t.context().matches(special);
+        if !orig.specials.contains(&special.name)
+            && let Some(target) = targets.iter().find(opened)
+            && let Err(err) = hyprctl::focus_monitor(&monitor.name)
+                .and_then(|()| hyprctl::focus_workspace(target))
+        {
+            eprintln!("warning: failed to hide {}: {err}", target.label());
+        }
+    }
     if let Some(mon) = &orig.monitor_name {
         if verbose {
             println!(" restoring original monitor: {mon}");
@@ -320,6 +342,15 @@ fn restore_original_focus(orig: &OriginalFocus, verbose: bool) {
     }
     if verbose {
         println!(" restoring original workspace: {}", orig.workspace.label());
+    }
+    // Focusing a special workspace toggles it, so leave a visible one alone.
+    let original = orig.workspace.context();
+    if original.is_special
+        && monitors
+            .iter()
+            .any(|m| original.matches(&m.special_workspace))
+    {
+        return;
     }
     if let Err(err) = hyprctl::focus_workspace(&orig.workspace) {
         eprintln!(
@@ -463,22 +494,23 @@ fn wait_for_target_workspace(target: &WorkspaceTarget, verbose: bool) -> Result<
 }
 
 pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan>) -> Result<()> {
-    let entries = effective_workspaces(ws);
-    for entry in &entries {
-        if let Some(layout) = &entry.layout {
-            layout.validate_placement()?;
-        }
+    let mut entries = effective_workspaces(ws);
+    check_placements(&entries)?;
+    let errors = super::inspect::workset_errors(ws, &entries);
+    let may_close = opts.clean_policy == CleanPolicy::Clean
+        || (opts.clean_policy == CleanPolicy::Prompt && io::stdin().is_terminal());
+    if may_close && !errors.is_empty() {
+        bail!(
+            "cleanup cancelled before launch\n  - {}",
+            errors.join("\n  - ")
+        );
     }
-    if opts.clean_policy == CleanPolicy::Clean
-        || (opts.clean_policy == CleanPolicy::Prompt && io::stdin().is_terminal())
-    {
-        let errors = super::inspect::workset_errors(ws, &entries);
-        if !errors.is_empty() {
-            bail!(
-                "cleanup cancelled before launch\n  - {}",
-                errors.join("\n  - ")
-            );
-        }
+    // Nothing gets closed, so launch what still works.
+    for error in &errors {
+        eprintln!("warning: {error}");
+    }
+    for layout in entries.iter_mut().filter_map(|e| e.layout.as_mut()) {
+        layout.make_slot_ids_unique();
     }
     let _launch_lock = acquire_launch_lock(opts.verbose)?;
     let effective_opts = RunOptions {
@@ -511,29 +543,31 @@ pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan
         plan
     };
     let mut global_claimed: HashSet<String> = HashSet::new();
+    if let Some(warning) = split_warning(&entries) {
+        eprintln!("{warning}");
+    }
     let mut missing = Vec::new();
 
     let run_result = (|| -> Result<()> {
-        for (index, (entry, workspace_target)) in entries.iter().zip(targets).enumerate() {
+        for (index, (entry, workspace_target)) in entries.iter().zip(&targets).enumerate() {
             println!(
                 "[Workspace {}/{}] {}",
                 index + 1,
                 entries.len(),
                 workspace_target.hypr_rule_spec()
             );
-            let workspace_ctx = if !effective_opts.silent
-                || entry.layout.is_some()
-                || workspace_target.is_special()
-            {
-                let ctx = ensure_target_active(&workspace_target, effective_opts.verbose)?;
+            let focus = !effective_opts.silent
+                || entry.layout.as_ref().is_some_and(LayoutNode::needs_focus);
+            let workspace_ctx = if focus {
+                let ctx = ensure_target_active(workspace_target, effective_opts.verbose)?;
                 did_switch_focus = true;
                 ctx
             } else {
                 workspace_target.context()
             };
 
-            if let Some(mon_spec) = entry.monitor.as_deref() {
-                apply_monitor_target(mon_spec, &workspace_target, effective_opts.verbose);
+            if focus && let Some(mon_spec) = entry.monitor.as_deref() {
+                apply_monitor_target(mon_spec, workspace_target, effective_opts.verbose);
             }
 
             match clean_workspace(
@@ -559,7 +593,7 @@ pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan
                     entry,
                     effective_opts,
                     &workspace_ctx,
-                    &workspace_target,
+                    workspace_target,
                     &mut global_claimed,
                 )
                 .with_context(|| format!("failed to launch layout (id: {})", entry.id))?;
@@ -577,15 +611,14 @@ pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan
                     entry,
                     effective_opts,
                     &workspace_ctx,
-                    &workspace_target,
+                    workspace_target,
                     &mut global_claimed,
                 )
                 .with_context(|| format!("failed to run commands (id: {})", entry.id))?;
-                if effective_opts.silent
-                    && let Some(mon_spec) = entry.monitor.as_deref()
-                {
-                    apply_monitor_target(mon_spec, &workspace_target, effective_opts.verbose);
-                }
+            }
+            // In the background, the workspace exists only once it has a window.
+            if !focus && let Some(mon_spec) = entry.monitor.as_deref() {
+                apply_monitor_target(mon_spec, workspace_target, effective_opts.verbose);
             }
         }
         if !missing.is_empty() {
@@ -603,14 +636,32 @@ pub fn run_workset(ws: &Workset, opts: RunOptions, approved: Option<&CleanupPlan
         && did_switch_focus
         && let Some(orig) = &orig_focus
     {
-        restore_original_focus(orig, effective_opts.verbose);
+        restore_original_focus(orig, &targets, effective_opts.verbose);
     }
 
     run_result
 }
 
+/// Without this setting, Hyprland picks each split direction from the window's shape.
+pub(super) fn split_warning(entries: &[EffectiveWorkspace]) -> Option<&'static str> {
+    let splits = |e: &EffectiveWorkspace| {
+        let tiles = e.layout.as_ref().and_then(|l| l.partition_windows().0);
+        matches!(tiles, Some(LayoutNode::Split(_)))
+    };
+    (entries.iter().any(splits) && hyprctl::option_is_off("dwindle:preserve_split"))
+        .then_some("warning: Hyprland ignores split directions unless dwindle:preserve_split is on")
+}
+
+fn check_placements(entries: &[EffectiveWorkspace]) -> Result<()> {
+    entries
+        .iter()
+        .filter_map(|entry| entry.layout.as_ref())
+        .try_for_each(LayoutNode::validate_placement)
+}
+
 pub fn workspace_cleanup_status(ws: &Workset) -> Result<CleanupPlan> {
     let entries = effective_workspaces(ws);
+    check_placements(&entries)?;
     plan_cleanup(
         &entries,
         &launch_targets(&entries)?,

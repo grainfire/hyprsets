@@ -23,6 +23,9 @@ pub struct AppConfig {
     pub tabs: Vec<TabConfig>,
     #[serde(rename = "workset")]
     pub worksets: Vec<Workset>,
+    /// Settings in the file that HyprSets does not know, such as typos.
+    #[serde(skip)]
+    pub unknown_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,6 +191,43 @@ impl LayoutNode {
         }
     }
 
+    /// Whether a launch must focus the workspace. Splits and tab groups act on the
+    /// focused window, while a lone or floating window can open in the background.
+    pub fn needs_focus(&self) -> bool {
+        fn grouped(node: &LayoutNode) -> bool {
+            match node {
+                LayoutNode::Leaf(slot) => !slot.group.is_empty(),
+                LayoutNode::Split(s) => grouped(&s.left) || grouped(&s.right),
+            }
+        }
+        matches!(self.partition_windows().0, Some(Self::Split(_))) || grouped(self)
+    }
+
+    /// Give repeated slot ids a new number, since launches track windows by id.
+    pub fn make_slot_ids_unique(&mut self) {
+        fn visit(node: &mut LayoutNode, f: &mut impl FnMut(&mut u32)) {
+            match node {
+                LayoutNode::Leaf(slot) => f(&mut slot.slot_id),
+                LayoutNode::Split(s) => {
+                    visit(&mut s.left, f);
+                    visit(&mut s.right, f);
+                }
+            }
+        }
+        let mut used = HashSet::new();
+        visit(self, &mut |id| {
+            used.insert(*id);
+        });
+        let mut seen = HashSet::new();
+        visit(self, &mut |id| {
+            if !seen.insert(*id) {
+                *id = (1..).find(|n| !used.contains(n)).unwrap_or(*id);
+                used.insert(*id);
+                seen.insert(*id);
+            }
+        });
+    }
+
     // Floating leaves share the editor tree, but consume no split at launch.
     pub fn partition_windows(&self) -> (Option<Self>, Vec<Self>) {
         fn project(node: &LayoutNode, floats: &mut Vec<LayoutNode>) -> Option<LayoutNode> {
@@ -252,8 +292,9 @@ impl AppConfig {
     }
 
     fn parse(raw: &str, path: &Path) -> Result<Self> {
-        let cfg: Self = toml::from_str(raw)
+        let mut cfg: Self = toml::from_str(raw)
             .with_context(|| format!("failed to parse config file: {}", path.display()))?;
+        cfg.unknown_keys = find_unknown_keys(&toml::from_str(raw)?);
         cfg.validate_tabs()?;
         cfg.warn_tab_version();
         Ok(cfg)
@@ -363,6 +404,7 @@ impl AppConfig {
             all_tab_position: None,
             tabs: Vec::new(),
             worksets: vec![workset],
+            unknown_keys: Vec::new(),
         }
     }
 }
@@ -384,6 +426,12 @@ impl AppConfig {
         Ok(())
     }
 
+    pub fn warn_unknown_keys(&self) {
+        for key in &self.unknown_keys {
+            eprintln!("warning: ignored {key}");
+        }
+    }
+
     fn warn_tab_version(&self) {
         if self.version <= 1 && !self.tabs.is_empty() {
             eprintln!("warning: config version <=1 with [[tab]] entries; enabling tab feature");
@@ -397,6 +445,90 @@ impl AppConfig {
             );
         }
     }
+}
+
+// Serde cannot report unknown fields inside tagged or flattened types, so check
+// names here. A test keeps these lists in step with the structs.
+fn find_unknown_keys(root: &toml::Table) -> Vec<String> {
+    const ROOT: &[&str] = &[
+        "version",
+        "default_tab",
+        "show_all_tab",
+        "all_tab_position",
+        "tab",
+        "workset",
+    ];
+    const TAB: &[&str] = &["id", "label", "worksets", "include_unassigned"];
+    const ENTRY: &[&str] = &["workspace", "monitor", "commands", "cwd", "env", "layout"];
+    const WORKSET: &[&str] = &["id", "name", "desc", "workspaces", "reuse", "silent"];
+    const SPLIT: &[&str] = &["type", "direction", "ratio", "left", "right"];
+    const LEAF: &[&str] = &[
+        "type",
+        "mode",
+        "width",
+        "height",
+        "x",
+        "y",
+        "slot_id",
+        "command",
+        "cwd",
+        "env",
+        "wait_after_ms",
+        "launch_timeout_ms",
+        "group",
+        "match_class",
+    ];
+
+    fn check(table: &toml::Table, known: &[&[&str]], at: &str, out: &mut Vec<String>) {
+        for key in table.keys() {
+            if !known.iter().any(|names| names.contains(&key.as_str())) {
+                out.push(format!("unknown setting '{key}' in {at}"));
+            }
+        }
+    }
+    fn tables<'a>(parent: &'a toml::Table, key: &str) -> impl Iterator<Item = &'a toml::Table> {
+        parent
+            .get(key)
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_table)
+    }
+    fn layout(parent: &toml::Table, key: &str, at: &str, out: &mut Vec<String>) {
+        let Some(node) = parent.get(key).and_then(toml::Value::as_table) else {
+            return;
+        };
+        if node.get("type").and_then(toml::Value::as_str) == Some("split") {
+            check(node, &[SPLIT], &format!("{at} split"), out);
+            layout(node, "left", at, out);
+            layout(node, "right", at, out);
+        } else {
+            let id = node.get("slot_id").map(ToString::to_string);
+            let at = format!("{at} slot #{}", id.unwrap_or_default());
+            check(node, &[LEAF], &at, out);
+        }
+    }
+
+    let mut out = Vec::new();
+    check(root, &[ROOT], "the config", &mut out);
+    let name = |table: &toml::Table| {
+        let id = table.get("id").and_then(toml::Value::as_str);
+        id.unwrap_or_default().to_string()
+    };
+    for tab in tables(root, "tab") {
+        check(tab, &[TAB], &format!("tab '{}'", name(tab)), &mut out);
+    }
+    for ws in tables(root, "workset") {
+        let at = format!("workset '{}'", name(ws));
+        check(ws, &[WORKSET, ENTRY], &at, &mut out);
+        layout(ws, "layout", &at, &mut out);
+        for (i, entry) in tables(ws, "workspaces").enumerate() {
+            let at = format!("{at} entry {}", i + 1);
+            check(entry, &[ENTRY], &at, &mut out);
+            layout(entry, "layout", &at, &mut out);
+        }
+    }
+    out
 }
 
 fn default_version() -> u32 {
@@ -571,6 +703,75 @@ mod tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 6);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_setting_we_save_is_known() {
+        let text = |s: &str| Some(s.to_string());
+        let env = HashMap::from([("ANY".to_string(), "1".to_string())]);
+        // No `..Default::default()`: a new field must be added here.
+        let leaf = LayoutNode::Leaf(WindowSlot {
+            placement: Placement {
+                mode: WindowMode::Floating,
+                width: Some(1),
+                height: Some(1),
+                x: Some(1),
+                y: Some(1),
+            },
+            slot_id: 1,
+            command: "a".into(),
+            cwd: Some("/".into()),
+            env: env.clone(),
+            wait_after_ms: Some(1),
+            launch_timeout_ms: Some(1),
+            group: vec!["b".into()],
+            match_class: text("c"),
+        });
+        let layout = Some(LayoutNode::Split(SplitNode {
+            direction: SplitDirection::Vertical,
+            ratio: 1.0,
+            left: Box::new(leaf.clone()),
+            right: Box::new(leaf),
+        }));
+        let entry = WorkspaceEntry {
+            workspace: text("1"),
+            monitor: text("DP-1"),
+            commands: vec!["a".into()],
+            cwd: Some("/".into()),
+            env: env.clone(),
+            layout: layout.clone(),
+        };
+        let mut cfg = AppConfig {
+            version: 2,
+            default_tab: text("t"),
+            show_all_tab: Some(true),
+            all_tab_position: Some(AllTabPosition::First),
+            tabs: vec![TabConfig {
+                id: "t".into(),
+                label: "T".into(),
+                worksets: vec!["w".into()],
+                include_unassigned: true,
+            }],
+            worksets: vec![Workset {
+                id: "w".into(),
+                name: "W".into(),
+                desc: "d".into(),
+                workspace: text("1"),
+                monitor: text("DP-1"),
+                commands: vec!["a".into()],
+                cwd: Some("/".into()),
+                env,
+                layout,
+                workspaces: vec![entry],
+                reuse: true,
+                silent: true,
+            }],
+            unknown_keys: Vec::new(),
+        };
+        let raw = toml::Table::try_from(&cfg).unwrap();
+        assert_eq!(find_unknown_keys(&raw), Vec::<String>::new());
+        cfg.unknown_keys.push("never saved".into());
+        assert_eq!(toml::Table::try_from(&cfg).unwrap(), raw);
     }
 
     #[test]

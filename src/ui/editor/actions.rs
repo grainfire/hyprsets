@@ -1,9 +1,9 @@
 use anyhow::{Result, bail};
 
-use crate::config::{AppConfig, LayoutNode, WindowSlot};
+use crate::config::{AppConfig, LayoutNode, WindowSlot, Workset};
 
 use super::{
-    EditorApp, EditorExit, Mode, Side, WorksetForm,
+    EditorApp, EditorExit, Mode, Side, Snapshot, UNDO_LIMIT, WorksetForm,
     layout::{
         adjust_ratio, collect_commands, leaf_at_path, next_slot_id, remove_leaf,
         replace_leaf_with_split, set_leaf_at_path,
@@ -13,6 +13,7 @@ use super::{
 
 impl EditorApp {
     pub(super) fn exit_saved(&mut self) -> Result<Option<EditorExit>> {
+        self.flush_ratio();
         // 保存は各アクションのオートセーブで行うため、ここでは追加保存しない
         Ok(Some(EditorExit::Saved(self.workset.clone())))
     }
@@ -200,16 +201,19 @@ impl EditorApp {
         let replaced = replace_leaf_with_split(&mut self.root, &path, direction, next_id);
         if replaced {
             self.sequential = false;
+            self.selected_path.push(Side::Right);
             self.mark_changed();
         }
     }
 
+    // Repeated nudges become one save and one undo step. See flush_ratio.
     pub(super) fn bump_ratio(&mut self, delta: f32) {
         if let Some((_, old, new)) = adjust_ratio(&mut self.root, &self.selected_path, delta)
             && (old - new).abs() > 0.0001
         {
             self.sequential = false;
-            self.mark_changed();
+            self.commit_workset();
+            self.ratio_unsaved = true;
         }
     }
 
@@ -290,6 +294,60 @@ impl EditorApp {
 
     pub(super) fn mark_changed(&mut self) {
         self.commit_workset();
+        self.save_change();
+    }
+
+    pub(super) fn flush_ratio(&mut self) {
+        if std::mem::take(&mut self.ratio_unsaved) {
+            self.save_change();
+        }
+    }
+
+    /// Save the workset and keep its previous state for undo.
+    pub(super) fn save_change(&mut self) {
+        self.ratio_unsaved = false;
+        let value = |ws: &Workset| toml::Value::try_from(ws).ok();
+        if value(&self.saved.workset) != value(&self.workset)
+            || self.saved.tab_id != self.selected_tab_id
+        {
+            let previous = std::mem::replace(
+                &mut self.saved,
+                Snapshot {
+                    workset: self.workset.clone(),
+                    tab_id: self.selected_tab_id.clone(),
+                    workspace_index: 0,
+                },
+            );
+            self.undo_stack.push(Snapshot {
+                workspace_index: self.workspace_index,
+                ..previous
+            });
+            if self.undo_stack.len() > UNDO_LIMIT {
+                self.undo_stack.remove(0);
+            }
+        }
+        self.autosave();
+    }
+
+    pub(super) fn undo(&mut self) {
+        let Some(previous) = self.undo_stack.pop() else {
+            self.message = Some("Nothing to undo".into());
+            return;
+        };
+        self.workset = previous.workset.clone();
+        self.selected_tab_id = previous.tab_id.clone();
+        self.workspace_index = previous.workspace_index;
+        (self.root, self.sequential) = super::ensure_layout(&self.workset, self.workspace_index);
+        while !self.selected_path.is_empty()
+            && leaf_at_path(&self.root, &self.selected_path).is_none()
+        {
+            self.selected_path.pop();
+        }
+        if leaf_at_path(&self.root, &self.selected_path).is_none() {
+            self.selected_path = super::first_leaf_path(&self.root).unwrap_or_default();
+        }
+        self.saved = previous;
+        self.message = Some("Undid last change".into());
         self.autosave();
     }
 }

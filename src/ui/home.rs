@@ -69,8 +69,10 @@ pub fn run_home(
     cfg: AppConfig,
     config_path: &Path,
     initial_selected_id: Option<String>,
+    launch_error: Option<String>,
 ) -> Result<HomeExit> {
     let mut app = HomeApp::new(cfg, config_path.to_path_buf(), initial_selected_id);
+    app.show_startup_problems(launch_error);
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
 

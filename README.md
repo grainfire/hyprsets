@@ -29,6 +29,7 @@ HyprSets is a fast, lightweight TUI and CLI launcher for Hyprland worksets — d
 
 ## Requirements
 - Hyprland `0.55+` with Lua config / `hyprctl eval` support and `hyprctl` on `PATH` (tested on Hyprland `0.57.2` / Omarchy `4.6`).
+- `dwindle:preserve_split = true` in Hyprland for layouts with splits. Omarchy sets this by default. Without it, Hyprland picks each split direction from the window's shape, and HyprSets warns before launching.
 - Rust `1.88+` (Edition 2024 + `let_chains`).
 - `python3` only when running `scripts/package.sh`.
 
@@ -83,7 +84,7 @@ Config path: `~/.config/hyprsets/hyprsets.toml` by default (override with `-c, -
   - `--clean`: close existing windows on the target workspace(s) without prompting (preserves reusable matches when `--reuse` is active).
   - `--keep`: leave existing windows open without prompting (also the safe default when stdin is non-interactive).
   - `--reuse`: reuse matching already-open windows instead of launching duplicates.
-  - `--silent`: launch in the background via workspace launch rules and restore your original monitor/workspace focus afterward.
+  - `--silent`: launch in the background via workspace launch rules. Layouts with splits or grouped tabs need focus while they are built, so those switch briefly and then restore your original monitor, workspace and hidden special workspaces.
 - `hyprsets capture <id> [--name <NAME>] [--desc <DESC>] [--workspace <WS> | --all-workspaces] [--tab <TAB_ID>] [--force] [--include-self] [--dry-run]` — snapshot a live workspace (or all non-empty numbered and named workspaces except special workspaces with `--all-workspaces`) as a workset:
   - Records floating sizes and monitor-relative positions, including workspaces with only floating windows. The Home capture dialog uses the same logic.
   - Infers the recursive tiled split tree, ratios, monitor, and native Hyprland tab groups (`group = [...]`).
@@ -181,7 +182,8 @@ The layout preview reads the loaded workset. The dry run queries Hyprland on dem
 - Split: `h` for horizontal, `v` or `s` for vertical; drag split bars with the mouse.
 - Ratio: `+` / `-` to adjust the active split.
 - Press `f` or click **Placement** for the selected slot. On Mode, press ←, → or Space to cycle Default, Tiled and Floating. Use Tab or Shift+Tab to move through width, height, X and Y. Backspace removes a digit and Delete clears the field. Enter saves and Esc cancels.
-- Commands & delay: `Enter` or `c` to edit the current slot command and optional `wait_after_ms`.
+- Undo: `u` reverts the last saved change, including a deleted slot. Repeated `+` / `-` presses count as one change.
+- Commands & delay: `Enter`, `c` or a double-click to edit the current slot command and optional `wait_after_ms`.
 - Workset info: `e` or `F2` to edit name, ID, target workspace, description, or tab.
 - Delete / swap: `x` or `d` to delete a slot (with confirmation); `w` swaps the selected slot with the next one.
 - `q`/`Esc` saves and returns.
@@ -266,6 +268,7 @@ commands = ["omarchy-launch-webapp 'https://app.slack.com/client'"]
 ```
 
 Configuration notes:
+- HyprSets ignores setting names it does not recognise and removes them on the next save. `hyprsets validate` lists them.
 - `workspace` accepts a workspace ID, name, or `special[:name]`.
 - `monitor` moves the target workspace to a matching monitor by output name (e.g. `DP-1`, `eDP-1`) or description substring.
 - `reuse = true` and `silent = true` enable `--reuse` and `--silent` persistently on a workset.

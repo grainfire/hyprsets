@@ -1,4 +1,4 @@
-use crate::run::SLOT_LAUNCH_DELAY;
+use crate::run::DEFAULT_SETTLE_DELAY;
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -20,7 +20,8 @@ const BUTTONS: &[(ToolbarAction, &str)] = &[
     (ToolbarAction::SplitV, "[v Split ↑↓]"),
     (ToolbarAction::RatioUp, "[+ Ratio]"),
     (ToolbarAction::RatioDown, "[- Ratio]"),
-    (ToolbarAction::Delete, "[D Delete]"),
+    (ToolbarAction::Delete, "[d Delete]"),
+    (ToolbarAction::Undo, "[u Undo]"),
     (ToolbarAction::Swap, "[w Swap]"),
     (ToolbarAction::Placement, "[f Placement]"),
     (ToolbarAction::EditCmd, "[Enter Command]"),
@@ -311,7 +312,7 @@ impl EditorApp {
         };
         let wait_label = format!(
             "Wait after (ms, empty = default {}ms)",
-            SLOT_LAUNCH_DELAY.as_millis()
+            DEFAULT_SETTLE_DELAY.as_millis()
         );
         let wait_title = if matches!(focus, SlotField::Wait) {
             Span::styled(
@@ -459,7 +460,7 @@ impl EditorApp {
             .unwrap_or_else(|| "selected".into());
         let lines = vec![
             Line::from(format!("Delete slot {target}?")),
-            Line::from("This cannot be undone after saving."),
+            Line::from("Press u afterwards to undo."),
             Line::from(""),
             Line::from("[y Yes]   [n No]"),
         ];

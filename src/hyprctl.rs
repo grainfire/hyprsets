@@ -83,6 +83,12 @@ pub fn active_monitor() -> Result<Monitor> {
     parse_active_monitor(&raw)
 }
 
+/// Whether a boolean option is off. Unknown options and errors count as on.
+pub fn option_is_off(name: &str) -> bool {
+    run_hyprctl(&["getoption", name])
+        .is_ok_and(|out| matches!(out.lines().next(), Some("bool: false" | "int: 0")))
+}
+
 pub fn parse_clients(raw: &str) -> Result<Vec<Client>> {
     serde_json::from_str(raw).context("failed to parse hyprctl clients -j output")
 }

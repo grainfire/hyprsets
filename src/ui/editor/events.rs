@@ -12,6 +12,9 @@ use super::{
 impl EditorApp {
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> Result<Option<EditorExit>> {
         self.finish_drag();
+        if !matches!(key.code, KeyCode::Char('+' | '-')) {
+            self.flush_ratio();
+        }
         match self.mode.clone() {
             Mode::Normal => self.handle_key_normal(key),
             Mode::Placement(form) => {
@@ -91,6 +94,7 @@ impl EditorApp {
             KeyCode::Char('w') => {
                 self.swap_with_next();
             }
+            KeyCode::Char('u') => self.undo(),
             _ => {}
         }
         Ok(None)
@@ -241,7 +245,7 @@ impl EditorApp {
                 };
                 self.workset.desc = form.desc.trim().to_string();
                 self.selected_tab_id = form.selected_tab.clone();
-                self.autosave();
+                self.save_change();
                 self.mode = Mode::Normal;
             }
             KeyCode::Backspace => match form.focus {
@@ -419,7 +423,14 @@ impl EditorApp {
                 self.hover_split = hit_split(mouse.column, mouse.row, ui).map(|h| h.path);
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(action) = hit_toolbar(mouse.column, mouse.row, ui) {
+                let action = hit_toolbar(mouse.column, mouse.row, ui);
+                if !matches!(
+                    action,
+                    Some(ToolbarAction::RatioUp | ToolbarAction::RatioDown)
+                ) {
+                    self.flush_ratio();
+                }
+                if let Some(action) = action {
                     self.hover_toolbar = Some(action);
                     if let Some(exit) = self.trigger_toolbar(action)? {
                         return Ok(Some(exit));
@@ -439,7 +450,7 @@ impl EditorApp {
                     let double = self.is_double_click(&hit.path);
                     self.selected_path = hit.path.clone();
                     if double {
-                        self.split_selected(super::SplitDirection::Horizontal);
+                        self.start_edit_command();
                     }
                     self.last_click = Some((hit.path.clone(), Instant::now()));
                 }
@@ -503,6 +514,7 @@ impl EditorApp {
             ToolbarAction::Placement => self.open_placement(),
             ToolbarAction::EditCmd => self.start_edit_command(),
             ToolbarAction::Swap => self.swap_with_next(),
+            ToolbarAction::Undo => self.undo(),
             ToolbarAction::EditWorkset => self.start_edit_workset(),
             ToolbarAction::Cancel => return self.exit_saved(),
         }

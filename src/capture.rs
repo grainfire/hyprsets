@@ -419,6 +419,8 @@ fn save_captured_workset(
     let mut cfg = AppConfig::load_or_init(config_path)
         .with_context(|| format!("failed to load config at {}", config_path.display()))?;
 
+    cfg.warn_unknown_keys();
+
     if let Some(tab_id) = opts.tab.as_deref()
         && !cfg.tabs.iter().any(|t| t.id == tab_id)
     {
@@ -437,11 +439,13 @@ fn save_captured_workset(
         cfg.worksets.push(workset);
     }
 
-    if let Some(tab_id) = opts.tab.as_deref()
-        && let Some(tab) = cfg.tabs.iter_mut().find(|t| t.id == tab_id)
-    {
-        if !tab.worksets.iter().any(|id| id == &opts.id) {
-            tab.worksets.push(opts.id.clone());
+    if let Some(tab_id) = opts.tab.as_deref() {
+        for tab in &mut cfg.tabs {
+            if tab.id != tab_id {
+                tab.worksets.retain(|id| id != &opts.id);
+            } else if !tab.worksets.contains(&opts.id) {
+                tab.worksets.push(opts.id.clone());
+            }
         }
         cfg.version = cfg.version.max(2);
     }

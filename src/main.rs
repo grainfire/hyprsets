@@ -114,7 +114,25 @@ fn main() {
     }
 }
 
+/// Print panics on a usable terminal instead of the TUI's raw alternate screen.
+fn restore_terminal_on_panic() {
+    let print_panic = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if crossterm::terminal::is_raw_mode_enabled().unwrap_or(false) {
+            let _ = crossterm::terminal::disable_raw_mode();
+            let _ = crossterm::execute!(
+                std::io::stdout(),
+                crossterm::terminal::LeaveAlternateScreen,
+                crossterm::event::DisableMouseCapture,
+                crossterm::cursor::Show
+            );
+        }
+        print_panic(info);
+    }));
+}
+
 fn try_main() -> Result<()> {
+    restore_terminal_on_panic();
     let cli = Cli::parse();
 
     if matches!(cli.command.as_ref(), Some(Command::Version)) {
@@ -187,6 +205,7 @@ fn try_main() -> Result<()> {
                 reuse,
                 silent,
             };
+            app_cfg.warn_unknown_keys();
             if dry_run {
                 return run::preview(find_workset(&app_cfg, &id)?, opts);
             }
@@ -211,9 +230,15 @@ fn try_main() -> Result<()> {
 
 fn run_interactive(mut app_cfg: AppConfig, config_path: &Path, verbose: bool) -> Result<()> {
     let mut last_selected_id: Option<String> = None;
+    let mut launch_error = None;
     loop {
         let initial_selection = last_selected_id.take();
-        match run_home(app_cfg.clone(), config_path, initial_selection)? {
+        match run_home(
+            app_cfg.clone(),
+            config_path,
+            initial_selection,
+            launch_error.take(),
+        )? {
             HomeExit::Quit => return Ok(()),
             HomeExit::Run {
                 id,
@@ -227,7 +252,15 @@ fn run_interactive(mut app_cfg: AppConfig, config_path: &Path, verbose: bool) ->
                     reuse: false,
                     silent: false,
                 };
-                return run_workset_launch(find_workset(&cfg, &id)?, opts, approved.as_ref());
+                // A launcher window closes when we exit, so show failures in the TUI.
+                match find_workset(&cfg, &id)
+                    .and_then(|ws| run_workset_launch(ws, opts, approved.as_ref()))
+                {
+                    Ok(()) => return Ok(()),
+                    Err(err) => launch_error = Some(format!("{err:#}")),
+                }
+                last_selected_id = Some(id);
+                app_cfg = cfg;
             }
             HomeExit::Edit(id) => {
                 last_selected_id = Some(id.clone());
@@ -324,8 +357,15 @@ fn build_workset_summaries(cfg: &AppConfig) -> Vec<WorksetSummary> {
                 ws.workspaces.len()
             };
 
-            let workspace = ws
-                .workspace
+            // A single entry is one workspace, however it is written.
+            let (workspace, monitor) = match ws.workspaces.as_slice() {
+                [entry] => (
+                    &entry.workspace,
+                    entry.monitor.as_ref().or(ws.monitor.as_ref()),
+                ),
+                _ => (&ws.workspace, ws.monitor.as_ref()),
+            };
+            let workspace = workspace
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -336,7 +376,7 @@ fn build_workset_summaries(cfg: &AppConfig) -> Vec<WorksetSummary> {
                 name: ws.name.clone(),
                 desc: ws.desc.clone(),
                 workspace,
-                monitor: ws.monitor.clone(),
+                monitor: monitor.cloned(),
                 workspaces_count,
                 slots_count: count_workset_slots(ws),
                 reuse: ws.reuse,
@@ -603,6 +643,7 @@ mod tests {
         ));
 
         let empty_cfg = AppConfig {
+            unknown_keys: Vec::new(),
             version: 2,
             default_tab: None,
             show_all_tab: None,

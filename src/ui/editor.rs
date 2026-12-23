@@ -28,6 +28,7 @@ use self::{
     persistence::load_tab_state,
 };
 
+const UNDO_LIMIT: usize = 50;
 const RATIO_MIN: f32 = 0.3;
 const RATIO_MAX: f32 = 2.5;
 
@@ -99,8 +100,17 @@ enum ToolbarAction {
     EditCmd,
     Placement,
     Swap,
+    Undo,
     EditWorkset,
     Cancel,
+}
+
+/// A saved state of the workset, with the workspace that was then edited.
+#[derive(Debug, Clone)]
+struct Snapshot {
+    workset: Workset,
+    tab_id: Option<String>,
+    workspace_index: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +190,10 @@ struct EditorApp {
     hover_split: Option<Vec<Side>>,
     tab_options: Vec<TabOption>,
     selected_tab_id: Option<String>,
+    saved: Snapshot,
+    undo_stack: Vec<Snapshot>,
+    // Ratio nudges are saved together once another action follows.
+    ratio_unsaved: bool,
 }
 
 impl EditorApp {
@@ -189,6 +203,13 @@ impl EditorApp {
         let saved_id = workset.id.clone();
         let (tab_options, selected_tab_id) = load_tab_state(&config_path, &workset.id);
         Self {
+            saved: Snapshot {
+                workset: workset.clone(),
+                tab_id: selected_tab_id.clone(),
+                workspace_index: 0,
+            },
+            undo_stack: Vec::new(),
+            ratio_unsaved: false,
             workset,
             saved_id,
             root,

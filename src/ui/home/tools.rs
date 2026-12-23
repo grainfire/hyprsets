@@ -61,6 +61,8 @@ h v        Split horizontally or vertically
 Enter      Edit command and delay
 e          Edit workset details
 w          Swap slots
+f          Set window placement
+u          Undo last change
 d          Delete slot
 q Esc      Return home";
 
@@ -175,7 +177,7 @@ impl Settings {
 }
 
 impl HomeApp {
-    fn report(&mut self, title: &'static str, text: String) {
+    pub(super) fn report(&mut self, title: &'static str, text: String) {
         self.mode = Mode::Report(Report {
             title,
             text,
